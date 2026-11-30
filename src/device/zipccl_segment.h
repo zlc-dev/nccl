@@ -59,11 +59,11 @@ __device__ __forceinline__ int WarpExclusivePrefix(int value, int lane) {
 }
 
 __device__ __forceinline__ unsigned SwizzleSignTile(unsigned tile) {
-    return tile ^ (tile >> 1);
+    return tile;
 }
 
 __device__ __forceinline__ unsigned SwizzleBf16Tile(unsigned tile) {
-    return tile ^ (tile >> 2);
+    return tile;
 }
 
 __device__ __forceinline__ std::uint32_t Uint4Word(const uint4& value,
