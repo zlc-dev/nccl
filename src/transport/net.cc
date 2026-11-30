@@ -18,6 +18,7 @@
 #include "shm.h"
 #include "compiler.h"
 #include "register_inline.h"
+#include "zipccl_p2p.h"
 
 static_assert(sizeof(ncclNetHandle_t) <= CONNECT_SIZE, "NET Connect info is too large");
 
@@ -613,6 +614,8 @@ static ncclResult_t recvConnect(struct ncclComm* comm, struct ncclConnect* conne
   }
 
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) recv->conn.buffs[p] = NCCL_NET_MAP_GET_POINTER(map, gpu, buffs[p]);
+  if (recv->connIndex == NCCL_CONN_ZIPCCL && !NCCL_NET_MAP_DEV_MEM(map, buffs[NCCL_PROTO_SIMPLE]))
+    recv->conn.flags |= ncclZipStageRecv;
 
   if (recv->proxyConn.sameProcess) {
     if (recv->proxyConn.connection->netDeviceHandle) {
