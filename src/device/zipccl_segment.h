@@ -1,22 +1,15 @@
 #pragma once
 
-#include "frame.cuh"
-#include "moments.cuh"
+#include "zipccl_frame.h"
+#include "zipccl_moments.h"
 #include <cuda_bf16.h>
 #include <cuda/pipeline>
 
 namespace zipccl {
 namespace device {
-constexpr int kWarpsPerCta = 16;
-constexpr int kThreads = kWarpSize * kWarpsPerCta;
-constexpr std::size_t kWordsPerBlock = kElementsPerBlock / kWarpSize;
 constexpr int kDreValuesPerThread = kDreValuesPerWarp / kWarpSize;
-constexpr int kBlocksPerRound = kWarpsPerCta / kSegmentsPerBlock;
 constexpr int kSignTilesPerWarp = kDreSignBytes / kBytesPerTile;
 constexpr int kBf16TilesPerWarp = kDreBf16Bytes / kBytesPerTile;
-constexpr int kDreRoundSlotsBytes = kWarpsPerCta * kDreValuesPerWarp;
-constexpr int kDreRoundCountsBytes = kWarpsPerCta * sizeof(std::uint16_t);
-constexpr int kDreFixedBytes = kWarpsPerCta * kDreWarpSharedBytes;
 
 struct EncodedInput {
     const std::uint8_t* sign_mantissa;
@@ -53,17 +46,6 @@ __device__ __forceinline__ std::uint8_t DecodeExponent(
         ? outliers[outlier_base + (bit == 0 ? 0u :
             __popc(exceptional & ((1u << bit) - 1u)))]
         : static_cast<std::uint8_t>(exponent_base + code - 1u);
-}
-
-__device__ __forceinline__ unsigned LanePrefix(std::uint32_t mask, int lane) {
-    return lane == 0 ? 0u : __popc(mask & ((1u << lane) - 1u));
-}
-
-__device__ __forceinline__ std::uint32_t LoadBitmapWord(
-        const std::uint32_t* bitmap, std::size_t word, int source_lane) {
-    const std::uint32_t value = threadIdx.x % kWarpSize == source_lane
-        ? bitmap[word] : 0u;
-    return __shfl_sync(0xffffffffu, value, source_lane);
 }
 
 __device__ __forceinline__ int WarpExclusivePrefix(int value, int lane) {
@@ -640,33 +622,6 @@ __device__ __forceinline__ void CopyDreBlock(
     unsigned tail = head + words * 4 + lane;
     if (tail < bytes) dst[tail] = packed[tail];
     __syncwarp(); // All lanes must finish reading before the next block reuses scratch.
-}
-
-template<bool FourFullRounds>
-__device__ __forceinline__ unsigned CompactSingleCta(
-        const std::uint16_t* counts, const std::uint8_t* slots,
-        EncodedOutput output, unsigned first_block, unsigned blocks, unsigned base,
-        std::uint8_t* scratch) {
-    const int warp = threadIdx.x / kWarpSize;
-    const int lane = threadIdx.x % kWarpSize;
-    const bool valid_pair = FourFullRounds || 2 * lane < blocks * kSegmentsPerBlock;
-    const int even = valid_pair ? counts[2 * lane] : 0;
-    const int odd = valid_pair ? counts[2 * lane + 1] : 0;
-    const int pair = even + odd;
-    const int prefix = WarpExclusivePrefix(pair, lane);
-    const int segment = lane / (kWarpSize / kSegmentsPerBlock);
-    const int source = 2 * warp + segment / 2;
-    const int first_count = __shfl_sync(0xffffffffu, even, source);
-    const int second_count = __shfl_sync(0xffffffffu, odd, source);
-    const int segment_base = __shfl_sync(0xffffffffu, prefix, source) +
-        ((segment & 1) ? first_count : 0);
-    const int count = (segment & 1) ? second_count : first_count;
-    const int total = __shfl_sync(0xffffffffu, prefix + pair, 31);
-    if (FourFullRounds || warp < blocks) {
-        CopyDreBlock(slots + warp * kElementsPerBlock, output, first_block + warp,
-                                   base + segment_base, count, scratch);
-    }
-    return base + total;
 }
 
 } // namespace device

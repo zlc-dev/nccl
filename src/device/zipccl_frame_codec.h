@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../zipccl/ring_compact.cuh"
+#include "zipccl_ring_compact.h"
 
 namespace ncclZipRing {
 using namespace zipccl::device;

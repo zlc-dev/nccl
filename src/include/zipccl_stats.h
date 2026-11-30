@@ -4,7 +4,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-#include "../../zipccl/moments.cuh"
+#include "zipccl_moments.h"
 
 // One immutable partial per elected Encode; snapshot packs publication version and sigma bits.
 constexpr unsigned ncclZipStatSlices = 4;

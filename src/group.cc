@@ -6,7 +6,7 @@
  *************************************************************************/
 
 #include "group.h"
-#include "../zipccl/frame.cuh"
+#include "zipccl_frame.h"
 #include "zipccl_p2p.h"
 #include "debug.h"
 #include "enqueue.h"

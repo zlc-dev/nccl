@@ -1,8 +1,27 @@
 #pragma once
 
-#include "zipccl.cuh"
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
 
 namespace zipccl {
+
+constexpr std::size_t kElementsPerBlock = 4096;
+
+// Byte offsets of the streams in a compressed Ring frame. The outlier
+// stream is provisioned for one byte per input element.
+struct Layout {
+    std::size_t sign_mantissa;
+    std::size_t bitmap[3];
+    std::size_t block_offsets;
+    std::size_t warp_offsets;
+    std::size_t outliers;
+    std::size_t capacity;
+    std::size_t bitmap_words;
+    std::size_t blocks;
+};
+
 namespace device {
 constexpr int kWarpSize = 32;
 constexpr int kDreValuesPerWarp = 1024;

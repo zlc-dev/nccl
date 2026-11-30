@@ -1,6 +1,6 @@
 #pragma once
 
-#include "single_cta.cuh"
+#include "zipccl_segment.h"
 
 namespace zipccl::device {
 // Each scan lane owns one block; each writer warp owns that lane's four segments.

@@ -5,7 +5,7 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
-#include "../../zipccl/frame.cuh"
+#include "zipccl_frame.h"
 #include "enqueue.h"
 #include "argcheck.h"
 #include "coll_net.h"
