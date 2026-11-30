@@ -619,6 +619,8 @@ struct ncclComm {
   struct ncclTopoGraph graphs[NCCL_NUM_ALGORITHMS];
   int maxTreePattern;
   bool zipRingConnected;
+  int zipMinChannels; // Zero selects the normal NCCL CTA policy.
+  int zipMaxChannels;
   bool initAlgoChannels[NCCL_NUM_ALGORITHMS];
   bool runtimeConn; // if dynamic connection is supported
   bool directMode; // if any process manages more than one local rank

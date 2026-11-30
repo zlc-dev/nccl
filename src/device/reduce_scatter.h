@@ -11,7 +11,7 @@
 #include "reduce_scatter_ring_codec.h"
 
 namespace {
-template <typename T, typename RedOp, typename Proto>
+template <typename T, typename RedOp, typename Proto, bool Zip = false>
 __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWorkColl* work) {
   const ncclRing* ring = &ncclShmem.channel.ring;
   int const* ringRanks = ring->userRanks;
@@ -29,12 +29,12 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   // Coverity reports that the callee treats &ring->next as an array.  However, due to the use of
   // FanSymmetric<1>, only the first element is ever accessed, so it's fine.
   // coverity[callee_ptr_arith:FALSE]
-  int connIndex = work->zipccl ? NCCL_CONN_ZIPCCL : 0;
+  int connIndex = Zip ? NCCL_CONN_ZIPCCL : 0;
   Primitives<T, RedOp, FanSymmetric<1>, 0, Proto, 0> prims(tid, nthreads, &ring->prev, &ring->next, work->sendbuff,
                                                            work->recvbuff, work->redOpArg, 0, connIndex, connIndex);
   using Codec = ReduceScatterRingCodec<T, RedOp, Proto>;
 #ifdef ZIPCCL_STAGE_TIMING
-  bool measure = Codec::IsEncoded && work->zipccl && tid == 0;
+  bool measure = Zip && tid == 0;
   unsigned long long encodeNs = 0, dreNs = 0, drcNs = 0;
   unsigned chunks = 0;
 #endif
@@ -50,7 +50,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 #ifdef ZIPCCL_STAGE_TIMING
     unsigned long long start = measure ? zipStageTime() : 0;
 #endif
-    if (Codec::IsEncoded && work->zipccl) Codec::encodeSend(prims, work, offset, nelem);
+    if constexpr (Zip) Codec::encodeSend(prims, work, offset, nelem);
     else prims.send(offset, nelem);
 #ifdef ZIPCCL_STAGE_TIMING
     unsigned long long encoded = measure ? zipStageTime() : 0;
@@ -60,7 +60,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     for (int j = 2; j < nranks; ++j) {
       rankDest = ringRanks[nranks - j];
       offset = dataOffset + rankDest * count;
-      if (Codec::IsEncoded && work->zipccl) Codec::decodeReduceEncodeSend(prims, work, offset, nelem);
+      if constexpr (Zip) Codec::decodeReduceEncodeSend(prims, work, offset, nelem);
       else prims.recvReduceSend(offset, nelem);
     }
 
@@ -70,7 +70,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 #endif
     rankDest = ringRanks[0];
     offset = dataOffset + rankDest * count;
-    if (Codec::IsEncoded && work->zipccl) Codec::decodeReduceCopy(prims, work, offset, dataOffset, nelem, /*postOp=*/true);
+    if constexpr (Zip) Codec::decodeReduceCopy(prims, work, offset, dataOffset, nelem, /*postOp=*/true);
     else prims.recvReduceCopy(offset, dataOffset, nelem, true);
 #ifdef ZIPCCL_STAGE_TIMING
     if (measure) {
@@ -82,27 +82,26 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 #endif
   }
 #ifdef ZIPCCL_STAGE_TIMING
-  if (Codec::IsEncoded && work->zipccl) {
+  if constexpr (Zip) {
     // Synchronize the participating threads, including the post roles.
     barrier_sync(15, nthreads);
     if (measure) {
-      constexpr int slices = 1;
-      size_t total = size_t(chunks) * nranks * slices;
+      size_t total = size_t(chunks) * nranks;
       for (int i = 0; i < ZipSliceTrace::capacity && size_t(i) < total; ++i) {
         const auto& t = zipTraceBuffer()[i];
-        int hop = (i / slices) % nranks;
+        int hop = i % nranks;
         printf("ZIP_SLICE rank=%d channel=%d row=%d total=%llu hop=%d slice=%d raw_bytes=%d "
                "recv=%llu,%llu send=%llu,%llu codec=%llu,%llu post=%llu,%llu\n",
                ncclShmem.comm.rank, int(ncclShmem.channelId), i, (unsigned long long)total,
-               hop, i % slices, t.rawBytes, hop ? t.recvBegin : 0ull, hop ? t.recvEnd : 0ull,
+               hop, int(blockIdx.y), t.rawBytes, hop ? t.recvBegin : 0ull, hop ? t.recvEnd : 0ull,
                hop < nranks-1 ? t.sendBegin : 0ull, hop < nranks-1 ? t.sendEnd : 0ull,
                t.codecBegin, t.codecEnd, t.postBegin, t.postEnd);
       }
     }
   }
   if (measure)
-    printf("ZIP_STAGE rank=%d channel=%d chunks=%u encode_ns=%llu dre_ns=%llu drc_ns=%llu\n",
-           ncclShmem.comm.rank, int(ncclShmem.channelId), chunks, encodeNs, dreNs, drcNs);
+    printf("ZIP_STAGE rank=%d channel=%d slice=%d chunks=%u encode_ns=%llu dre_ns=%llu drc_ns=%llu\n",
+           ncclShmem.comm.rank, int(ncclShmem.channelId), int(blockIdx.y), chunks, encodeNs, dreNs, drcNs);
 #endif
 }
 } // namespace
@@ -111,6 +110,12 @@ template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
     using Proto = ProtoSimple<REDUCESCATTER_CHUNKSTEPS / REDUCESCATTER_SLICESTEPS, REDUCESCATTER_SLICESTEPS>;
+    if constexpr (ReduceScatterRingCodec<T, RedOp, Proto>::IsEncoded) {
+      if (work->zipccl) {
+        runRing<T, RedOp, ProtoSimple<1, REDUCESCATTER_SLICESTEPS>, true>(tid, nthreads, work);
+        return;
+      }
+    }
     runRing<T, RedOp, Proto>(tid, nthreads, work);
   }
 };

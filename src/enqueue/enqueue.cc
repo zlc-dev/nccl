@@ -32,7 +32,6 @@
 NCCL_PARAM(L1SharedMemoryCarveout, "L1_SHARED_MEMORY_CARVEOUT", 0);
 NCCL_PARAM(AllgathervEnable, "ALLGATHERV_ENABLE", 1);
 NCCL_PARAM(EnqueueRearchEnable, "ENQUEUE_REARCH_ENABLE", 0);
-NCCL_PARAM(ZipCtas, "ZIP_CTAS", 0);
 NCCL_PARAM(SymCeThreshold, "SYM_CE_THRESHOLD", 8 * 1024 * 1024);
 NCCL_PARAM(P2pPerChannelRegNetBw, "P2P_PER_CHANNEL_REG_NET_BW", /*GB/s*/ -1); // -1 = full network bw
 
@@ -654,12 +653,13 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
 static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan,
                                             struct ncclKernelPlanBudget* budget) {
   struct ncclKernelPlanner* planner = &comm->planner;
-  const int64_t requestedZipCtas = ncclParamZipCtas();
   // Estimate number of tasks that will fit in this plan.
   int nPlanColls = 0;
   size_t trafficBytes[2 * 2] = {0, 0, 0, 0}; // [collnet][nvls]
   int nChannels[2 * 2] = {0, 0, 0, 0}; // [collnet][nvls]
-  int const nMaxChannels[2 * 2] = {comm->nChannels, comm->nvlsChannels, // [collnet][nvls]
+  const auto* firstTask = ncclIntruQueueHead(&planner->collTaskQueue);
+  int const nMaxChannels[2 * 2] = {firstTask && firstTask->zipccl ? comm->zipMaxChannels : comm->nChannels,
+                                   comm->nvlsChannels, // [collnet][nvls]
                                    comm->nChannels, std::min(comm->nChannels, comm->nvlsChannels)};
   constexpr size_t MinTrafficPerChannel = 32 << 10; // 32K traffic as minimal
   do {
@@ -685,8 +685,12 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       // We must check the minCTAs first to avoid the case where task->minCTAs > task->maxCTAs.
       // For example, comm's min/max CTAs set to [8, 32] and config only set maxCTAs=4.
       // We would have task->minCTAs=8 and task->maxCTAs=4.
-      task->nMaxChannels = std::max<int>(task->nMaxChannels, task->minCTAs);
-      task->nMaxChannels = std::min<int>(task->nMaxChannels, task->maxCTAs);
+      if (task->zipccl && comm->zipMinChannels != 0) {
+        task->nMaxChannels = std::clamp<int>(task->nMaxChannels, comm->zipMinChannels, comm->zipMaxChannels);
+      } else {
+        task->nMaxChannels = std::max<int>(task->nMaxChannels, task->minCTAs);
+        task->nMaxChannels = std::min<int>(task->nMaxChannels, task->maxCTAs);
+      }
       // nvlsCTAs has no comm default (UNDEF == no cap), so it is applied only when resolved to a value.
       if (task->isNvls && task->nvlsCTAs != NCCL_CONFIG_UNDEF_INT)
         task->nMaxChannels = std::min<int>(task->nMaxChannels, task->nvlsCTAs);
@@ -761,9 +765,9 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       size_t cellsLo;
       size_t cellsHi;
       int nMidChannels;
-      if (task->zipccl && requestedZipCtas > 0) {
+      if (task->zipccl && comm->zipMinChannels != 0) {
         // ZipCCL owns this plan. Reserve at least one cell for every active channel.
-        const int zipChannels = std::min<size_t>(cells, std::min<int64_t>(requestedZipCtas, comm->nChannels));
+        const int zipChannels = std::min<size_t>(cells, task->nMaxChannels);
         cellsPerChannel = cells / zipChannels;
         cellsLo = cellsPerChannel;
         nMidChannels = std::max(0, zipChannels - 2);
@@ -935,6 +939,11 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       INFO(NCCL_TUNING, "%s: %ld Bytes -> Algo %s proto %s channel{Lo..Hi}={%d..%d} cgaClusterSize %d",
            task->zipccl ? "ZipCCLReduceScatter" : ncclFuncToString(task->func), task->count * ncclTypeSize(task->datatype), ncclAlgoToString(task->algorithm),
            ncclProtoToString(task->protocol), devWork->channelLo, devWork->channelHi, plan->cgaClusterSize);
+      if (task->zipccl) {
+        INFO(NCCL_TUNING, "ZipCCL CTA policy=%s, channels=%u, CTAs=%u, available channels=%d, native channels=%d",
+             comm->zipMinChannels != 0 ? "ZipCCL" : "NCCL", unsigned(task->nChannels),
+             unsigned(task->nChannels) * ncclZipSlicesPerChunk, comm->zipMaxChannels, comm->nChannels);
+      }
 
       if (task->isCollnet) {
         TRACE(NCCL_COLL,
@@ -1768,12 +1777,12 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
             NCCLCHECKGOTO(scheduleCollTasksToPlan(comm, plan, &budget), result, failure);
           }
           const auto* coll = ncclIntruQueueHead(&plan->collTaskQueue);
-          const bool fixedZipCtas = coll && coll->zipccl && ncclParamZipCtas() > 0;
-          if (!fixedZipCtas && planner->nTasksColl == 0 && planner->nTasksBcast != 0) {
+          const bool zipPlan = coll && coll->zipccl;
+          if (!zipPlan && planner->nTasksColl == 0 && planner->nTasksBcast != 0) {
             NCCLCHECKGOTO(ncclScheduleBcastTasksToPlan(comm, plan, &budget), result, failure);
           }
           // And only drain p2p tasks once colls are depleted.
-          if (!fixedZipCtas && planner->nTasksColl == 0 && planner->nTasksBcast == 0 && planner->nTasksP2p != 0) {
+          if (!zipPlan && planner->nTasksColl == 0 && planner->nTasksBcast == 0 && planner->nTasksP2p != 0) {
             NCCLCHECKGOTO(scheduleP2pTasksToPlan(comm, &p2pEpoch, &p2pRound, plan, &budget), result, failure);
           }
         }
@@ -1925,8 +1934,10 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   // A configured ZipCCL collective owns its plan. Launch after NCCL has
   // joined user streams so grouped calls and graph replays see current input.
   const auto* task = ncclIntruQueueHead(&plan->collTaskQueue);
-  if (task && task->zipccl)
+  if (task && task->zipccl) {
+    grid.y = ncclZipSlicesPerChunk;
     smem = std::max(smem, zipccl::device::RingDreScratchBytes(ncclZipWorkerWarps));
+  }
   if (task && task->zipccl && !task->zipSigma) {
     if (task->next) return ncclInternalError;
     auto* workspace = &reinterpret_cast<ncclKernelCommAndChannels*>(comm->devComm)->zipStats;
@@ -2199,6 +2210,7 @@ ncclResult_t ncclGetAlgoInfo(struct ncclComm* comm, struct ncclTaskColl* info, i
   info->algorithm = NCCL_ALGO_UNDEF;
   info->protocol = NCCL_PROTO_UNDEF;
   struct ncclTuningInput_t input;
+  input.zipccl = info->zipccl;
   input.comm = comm;
   input.tuningMask = NCCL_TUNING_MASK_GENERAL_KERNELS;
   // Env (NCCL_ALGO/PROTO/SYM_KERNEL) is a global override that wins over per-call
@@ -2308,6 +2320,8 @@ static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl*
   if (info->protocol == NCCL_PROTO_LL128) chunkSize = (chunkSize / NCCL_LL128_LINEELEMS) * NCCL_LL128_DATAELEMS;
   if (info->zipccl) {
     if (info->algorithm != NCCL_ALGO_RING || info->protocol != NCCL_PROTO_SIMPLE) return ncclInvalidUsage;
+    static_assert(REDUCESCATTER_CHUNKSTEPS == ncclZipSlicesPerChunk * REDUCESCATTER_SLICESTEPS,
+                  "ZipCCL launches one CTA per ReduceScatter slice");
     constexpr size_t elements = ncclZipRawSliceBytes / sizeof(uint16_t);
     static_assert(ncclZipStepBytes % zipccl::device::kRingFrameAlignment == 0 &&
                   sizeof(ncclSendMem) % zipccl::device::kRingFrameAlignment == 0 &&

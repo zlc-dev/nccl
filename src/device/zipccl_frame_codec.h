@@ -120,7 +120,8 @@ struct PayloadTransform<Op, In, PayloadFormat::Compressed> {
     const auto layout = FrameLayout(args.elements, kRingFrameAlignment);
     constexpr int slotBytes = ncclZipRawSliceBytes / sizeof(uint16_t);
     auto* comm = reinterpret_cast<const ncclKernelCommAndChannels*>(ncclShmem.args.comm);
-    auto* slots = comm->zipOutlierSlots + size_t(ncclShmem.channelId) * RingWorkspaceBytes(slotBytes);
+    size_t slot = size_t(ncclShmem.channelId) * ncclZipSlicesPerChunk + blockIdx.y;
+    auto* slots = comm->zipOutlierSlots + slot * RingWorkspaceBytes(slotBytes);
     auto* counts = reinterpret_cast<uint16_t*>(slots + slotBytes);
     auto output = encodeSegments<Op, In, false>(prims, tid, workers, args, layout, slots, counts, sums);
     prims.syncCodecWorkers();

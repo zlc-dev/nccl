@@ -479,7 +479,7 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
   __syncthreads(); // publish ncclShmem
 
   while (ncclShmem.aborted == 0) {
-    profiler(START);
+    if (blockIdx.y == 0) profiler(START);
     if (0 <= SpecializedFnId && ncclShmem.funcId == (unsigned)SpecializedFnId) {
       SpecializedRunWorkBatch().run();
     } else {
@@ -489,11 +489,27 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
     if (ncclShmem.nextBatchIx == -1) break;
     int batchIx = ncclShmem.nextBatchIx;
     __syncthreads();
-    profiler(STOP);
+    if (blockIdx.y == 0) profiler(STOP);
     // Keep workStorage stable until thread 0 finishes counting.
     if (ncclShmem.comm.progressCounters != nullptr) __syncthreads();
     loadWorkBatchToShmem(tid, tn, args, batchIx);
     __syncthreads();
+  }
+  if (gridDim.y == ncclZipSlicesPerChunk) {
+    // Both slices share one channel's accounting. Only the last CTA reports completion.
+    __syncthreads();
+    if (tid == 0) {
+      auto* comm = reinterpret_cast<ncclKernelCommAndChannels*>(ncclShmem.args.comm);
+      auto* completed = &comm->zipCompletedSlices[ncclShmem.channelId];
+      const unsigned aborted = ncclShmem.aborted ? 2 : 0;
+      const unsigned previous = atomicOr(completed, 1 | aborted);
+      if (previous != 0) {
+        atomicExch(completed, 0);
+        ncclShmem.aborted |= previous & 2;
+        profiler(FINI);
+      }
+    }
+    return;
   }
   // Publish progress-counter completion for the last batch only after every thread has left the work body.
   if (ncclShmem.comm.progressCounters != nullptr) __syncthreads();

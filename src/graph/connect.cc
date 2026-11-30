@@ -330,6 +330,8 @@ NCCL_PARAM(MaxNrings, "MAX_NRINGS", -2);
 // New naming
 NCCL_PARAM(MinNchannels, "MIN_NCHANNELS", -2);
 NCCL_PARAM(MaxNchannels, "MAX_NCHANNELS", -2);
+NCCL_PARAM(ZipMinCtas, "ZIPCCL_MIN_CTAS", 0);
+NCCL_PARAM(ZipMaxCtas, "ZIPCCL_MAX_CTAS", 0);
 
 int ncclMinNchannels() {
   int minNchannels = 0;
@@ -489,6 +491,17 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
     nChannels = comm->nChannels = copyChannels(comm, nChannels, 2 * nChannels, ringPrev, ringNext);
   }
 
+  {
+    const int64_t zipMin = ncclParamZipMinCtas();
+    const int64_t zipMax = ncclParamZipMaxCtas();
+    if (zipMin > 0 || zipMax > 0) {
+      const int channelLimit = comm->sharedRes->owner == comm ? MAXCHANNELS : comm->sharedRes->tpNChannels;
+      const int maxChannels = zipMax > 0 ? std::min<int64_t>(zipMax, channelLimit) : channelLimit;
+      comm->zipMinChannels = std::clamp<int64_t>(zipMin, 1, maxChannels);
+      comm->zipMaxChannels = std::clamp(nChannels, comm->zipMinChannels, maxChannels);
+    }
+  }
+
   // Honor NCCL_MIN_NRINGS/NCCL_MAX_NRINGS.
   // We permit combining max, then min, to only use the first channels, then duplicate them.
   if (comm->sharedRes->owner != comm) {
@@ -519,6 +532,7 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
   }
 
   // Create rings array and check all is fine
+  if (comm->zipMinChannels == 0) comm->zipMaxChannels = nChannels;
   NCCLCHECKGOTO(ncclBuildRings(nChannels, rings, comm->rank, comm->nRanks, ringPrev, ringNext), ret, fail);
 
 exit:

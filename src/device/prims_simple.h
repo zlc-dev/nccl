@@ -36,6 +36,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   int zipTraceSlice = 0;
 #endif
   const int stepSize;
+  const bool zip;
   Fan fan;
   int index; // Peer index I'm responsible for
   int flags;
@@ -347,13 +348,13 @@ public:
     }
   }
 
-  template <int Recv, int Send, bool ZipTrace = false, typename Fn>
+  template <int Recv, int Send, bool Zip = false, typename Fn>
   __device__ __forceinline__ void process(Fn&& fn, uint32_t sendDirectFlag = 0, uint32_t recvDirectFlag = 0) {
     NVCC_PRAGMA_UNROLL_DISABLED
     for (int slice = 0; slice < SlicePerChunk; slice++) {
 #ifdef ZIPCCL_STAGE_TIMING
       ZipSliceTrace* trace = nullptr;
-      if (ZipTrace && zipTraceSlice < ZipSliceTrace::capacity)
+      if (Zip && zipTraceSlice < ZipSliceTrace::capacity)
         trace = &zipTraceBuffer()[zipTraceSlice++];
 #endif
       if (tid < nworkers) {
@@ -366,7 +367,7 @@ public:
           auto begin = polling ? zipStageTime() : 0ull;
 #endif
           while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
-            connStepCache = loadStepValue(connStepPtr);
+            connStepCache = Zip ? ld_acquire_sys_global(connStepPtr) : loadStepValue(connStepPtr);
             if (checkAbort(flags, Aborted, spins)) break;
           }
 #ifdef ZIPCCL_STAGE_TIMING
@@ -422,7 +423,7 @@ public:
           nsend = fan.nsend();
         }
 #ifdef ZIPCCL_STAGE_TIMING
-        if constexpr (ZipTrace) {
+        if constexpr (Zip) {
           if (trace && tid == 0) {
             trace->rawBytes = fn.eltN * sizeof(T);
             trace->codecBegin = zipStageTime();
@@ -447,7 +448,7 @@ public:
       }
       barrier();
       if (flags & (Recv * (RoleWaitRecv | RolePostRecv) | Send * (RoleWaitSend | RolePostSend))) {
-        step += StepPerSlice;
+        step += StepPerSlice * (Zip ? ncclZipSlicesPerChunk : 1);
       }
       if (flags & (Recv * RolePostRecv | Send * RolePostSend)) {
 #ifdef ZIPCCL_STAGE_TIMING
@@ -455,10 +456,21 @@ public:
         bool recordPost = trace && (!Send || (flags & RolePostSend));
         if (recordPost) trace->postBegin = zipStageTime();
 #endif
-        if (Send && (!Recv || (flags & RolePostSend)) && (dstSize != 0 || (flags & ConnFifoEnabled))) {
-          fence_acq_rel_sys();
+        if constexpr (Zip) {
+          // A later slice may finish first. Publish only after the preceding
+          // slot so the shared tail/head always describes a contiguous prefix.
+          const uint64_t slot = step - ncclZipSlicesPerChunk * StepPerSlice;
+          int spins = 0;
+          while (ld_acquire_sys_global(connStepPtr) < slot) {
+            if (checkAbort(flags, Aborted, spins)) break;
+          }
+          if (!(flags & Aborted)) st_release_sys_global(connStepPtr, slot + StepPerSlice);
+        } else {
+          if (Send && (!Recv || (flags & RolePostSend)) && (dstSize != 0 || (flags & ConnFifoEnabled))) {
+            fence_acq_rel_sys();
+          }
+          st_relaxed_sys_global(connStepPtr, step);
         }
-        st_relaxed_sys_global(connStepPtr, step);
 #ifdef ZIPCCL_STAGE_TIMING
         if (recordPost) trace->postEnd = zipStageTime();
 #endif
@@ -548,18 +560,18 @@ private:
       ncclNetDeviceUnpackSetup(netDeviceHandle, group, index);
       flags |= NetDeviceUnpack;
     }
-    step = conn->step;
-    step = roundUp(step, SlicePerChunk * StepPerSlice);
+    step = roundUp(conn->step, (zip ? ncclZipSlicesPerChunk : SlicePerChunk) * StepPerSlice);
     if (flags & RolePostRecv) {
       connStepPtr = conn->head;
-      *connStepPtr = step; // Return credits in case we rounded up.
+      if (!zip || blockIdx.y == 0) *connStepPtr = step; // Return credits in case we rounded up.
     }
+    if (zip) step += blockIdx.y * StepPerSlice;
     if (flags & RoleWaitRecv) {
       // WaitRecv role saves since that's who needs it in setDataPtrs()
       if ((flags & PatMode) == 0) ncclShmem.groups[group].recvConns[index] = conn;
       flags |= (conn->flags & NCCL_NVLS_MIN_POLL) ? NvlsMinPolling : 0;
       connStepPtr = conn->tail;
-      connStepCache = loadStepValue(connStepPtr);
+      connStepCache = zip ? ld_acquire_sys_global(connStepPtr) : loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
       connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
       if (conn->connFifo != nullptr) {
@@ -595,8 +607,8 @@ private:
   __device__ __forceinline__ void loadSendConn(ncclDevChannelPeer* peer, int connIndex, uint32_t direct, int ipcRegFlag,
                                                int netRegFlag) {
     conn = &peer->send[connIndex];
-    step = conn->step;
-    step = roundUp(step, SlicePerChunk * StepPerSlice);
+    step = roundUp(conn->step, (zip ? ncclZipSlicesPerChunk : SlicePerChunk) * StepPerSlice);
+    if (zip) step += blockIdx.y * StepPerSlice;
 
     connFifo = conn->connFifo;
     if (connFifo != nullptr) flags |= ConnFifoEnabled;
@@ -682,7 +694,8 @@ public:
                         uint8_t connIndexSend = 0, struct ncclDevWorkColl* collWork = nullptr,
                         struct ncclDevWorkP2p* p2pWork = nullptr, int stepSize_ = 0, int mode = primsModeDefault)
     : tid(tid), nthreads(nthreads), tidInBlock(threadIdx.x), group(group),
-      stepSize(connIndexSend == NCCL_CONN_ZIPCCL ? ncclZipStepBytes / sizeof(T) : stepSize_ == 0 ? ncclShmem.comm.buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS / sizeof(T) : stepSize_) {
+      stepSize(connIndexSend == NCCL_CONN_ZIPCCL ? ncclZipStepBytes / sizeof(T) : stepSize_ == 0 ? ncclShmem.comm.buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS / sizeof(T) : stepSize_),
+      zip(connIndexSend == NCCL_CONN_ZIPCCL) {
     int peer = -1;
     flags = 0;
     index = -1;
@@ -856,7 +869,11 @@ public:
       return;
     }
     // Save steps for the next operation
-    if (flags & (RolePostSend | RolePostRecv)) conn->step = step;
+    if (flags & (RolePostSend | RolePostRecv)) {
+      if (!zip) conn->step = step;
+      // The last slice publishes both slots before saving the next chunk base.
+      else if (blockIdx.y == ncclZipSlicesPerChunk - 1) conn->step = step - blockIdx.y * StepPerSlice;
+    }
     if ((flags & NetRegMode) && (flags & RoleWaitSend)) {
       // Make sure we wait until the proxy has sent data before we return.
       // We don't want the next CUDA kernel to overwrite the send buffer which

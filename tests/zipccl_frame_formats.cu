@@ -21,6 +21,13 @@ __global__ void processFrame(ncclKernelCommAndChannels* comm, uint16_t* local, i
     ncclShmem.channelId = 0;
   }
   __syncthreads();
+  if (gridDim.y == ncclZipSlicesPerChunk) {
+    local += blockIdx.y * n;
+    if (src) src = reinterpret_cast<RingFrameHeader*>(reinterpret_cast<uint8_t*>(src) + blockIdx.y * capacity);
+    if (dst) dst = reinterpret_cast<RingFrameHeader*>(reinterpret_cast<uint8_t*>(dst) + blockIdx.y * capacity);
+    if (dense) dense += blockIdx.y * n;
+    if (staged) staged += blockIdx.y * capacity;
+  }
   Workers workers;
   if constexpr (Op == SegmentOp::Encode || Op == SegmentOp::StatEncode) {
     // Construct even a small compressed input to exercise compressed-to-raw transitions.
@@ -108,22 +115,93 @@ static bool check32Warps() {
   return pos == *total;
 }
 
+template<bool Send>
+struct FifoSlice {
+  ncclDevWorkColl* work = nullptr;
+  uint16_t value;
+  template<int, int, int, int, int, int, int>
+  __device__ void operator()(int tid, int, int, int, int, void** srcs, int, void** dsts,
+                             int32_t* sizes, uint32_t, uint32_t) {
+    if (tid != 0) return;
+    if constexpr (Send) {
+      *static_cast<uint16_t*>(dsts[0]) = value;
+      sizes[0] = 1;
+    } else {
+      if (*static_cast<const uint16_t*>(srcs[0]) != value) asm("trap;");
+    }
+  }
+};
+
+constexpr int fifoIterations = NCCL_STEPS + 1;
+
+__global__ void checkSharedFifo(ncclDevChannelPeer** peers, uint32_t* abortFlag, unsigned first) {
+  if (threadIdx.x == 0) {
+    ncclShmem.channel.peers = peers;
+    ncclShmem.comm.abortFlag = abortFlag;
+    ncclShmem.aborted = 0;
+  }
+  __syncthreads();
+  int peer = 0;
+  using Proto = ProtoSimple<1, REDUCESCATTER_SLICESTEPS>;
+  Primitives<uint16_t, FuncSum<uint16_t>, FanSymmetric<1>, 0, Proto, 0> prims(
+      threadIdx.x, blockDim.x, &peer, &peer, nullptr, nullptr, 0, 0, NCCL_CONN_ZIPCCL, NCCL_CONN_ZIPCCL);
+  for (unsigned i = 0; i < fifoIterations; ++i) {
+    uint16_t value = first + i * ncclZipSlicesPerChunk + blockIdx.y;
+    prims.process<0, 1, true>(FifoSlice<true>{nullptr, value});
+    prims.process<1, 0, true>(FifoSlice<false>{nullptr, value});
+  }
+}
+
+static bool checkSharedFifo() {
+  auto* peer = allocate<ncclDevChannelPeer>(1);
+  *peer = {};
+  auto** peers = allocate<ncclDevChannelPeer*>(1);
+  peers[0] = peer;
+  auto* abortFlag = allocate<uint32_t>(1);
+  *abortFlag = 0;
+  auto* buffer = allocate<char>(ncclZipStepBytes * NCCL_STEPS);
+  auto* progress = allocate<uint64_t>(2);
+  progress[0] = progress[1] = 0;
+  auto& send = peer->send[NCCL_CONN_ZIPCCL];
+  send.buffs[NCCL_PROTO_SIMPLE] = buffer;
+  send.stepSize = ncclZipStepBytes;
+  send.head = progress;
+  send.tail = progress + 1;
+  auto& recv = peer->recv[NCCL_CONN_ZIPCCL];
+  recv = send;
+  constexpr uint64_t steps = fifoIterations * ncclZipSlicesPerChunk * REDUCESCATTER_SLICESTEPS;
+  bool ok = true;
+  for (unsigned i = 1; i <= 2; ++i) {
+    checkSharedFifo<<<dim3(1, ncclZipSlicesPerChunk), 64>>>(peers, abortFlag, i * 100);
+    check(cudaDeviceSynchronize());
+    ok &= progress[0] == i * steps && progress[1] == i * steps && send.step == i * steps && recv.step == i * steps;
+  }
+  check(cudaFree(progress));
+  check(cudaFree(buffer));
+  check(cudaFree(abortFlag));
+  check(cudaFree(peers));
+  check(cudaFree(peer));
+  return ok;
+}
+
 int main() {
   if (!check32Warps()) return 1;
+  if (!checkSharedFifo()) return 9;
   constexpr int elements = ncclZipRawSliceBytes / sizeof(uint16_t);
   constexpr int scratch = RingDreScratchBytes(ncclZipWorkerWarps);
   constexpr int workers = ncclZipWorkerWarps * kWarpSize;
-  constexpr size_t capacity = sizeof(RingFrameHeader) + FrameLayout(elements, kRingFrameAlignment).capacity;
+  constexpr size_t capacity = AlignFrameOffset(
+      sizeof(RingFrameHeader) + FrameLayout(elements, kRingFrameAlignment).capacity, kRingFrameAlignment);
   auto* comm = allocate<ncclKernelCommAndChannels>(1);
-  comm->zipOutlierSlots = allocate<uint8_t>(RingWorkspaceBytes(elements));
-  auto* input = allocate<uint16_t>(3 * elements);
-  auto* dense = allocate<uint16_t>(elements);
+  comm->zipOutlierSlots = allocate<uint8_t>(ncclZipSlicesPerChunk * RingWorkspaceBytes(elements));
+  auto* input = allocate<uint16_t>(3 * ncclZipSlicesPerChunk * elements);
+  auto* dense = allocate<uint16_t>(ncclZipSlicesPerChunk * elements);
   RingFrameHeader *hostSrc, *src;
-  check(cudaHostAlloc(&hostSrc, capacity, cudaHostAllocMapped));
+  check(cudaHostAlloc(&hostSrc, ncclZipSlicesPerChunk * capacity, cudaHostAllocMapped));
   check(cudaHostGetDevicePointer(&src, hostSrc, 0));
   uint8_t* staged;
-  check(cudaMalloc(&staged, capacity));
-  auto* dst = reinterpret_cast<RingFrameHeader*>(allocate<uint8_t>(capacity));
+  check(cudaMalloc(&staged, ncclZipSlicesPerChunk * capacity));
+  auto* dst = reinterpret_cast<RingFrameHeader*>(allocate<uint8_t>(ncclZipSlicesPerChunk * capacity));
   auto* sigma = allocate<float>(1);
   *sigma = .03f;
   check(cudaFuncSetAttribute(processFrame<SegmentOp::Encode>, cudaFuncAttributeMaxDynamicSharedMemorySize, scratch));
@@ -174,8 +252,29 @@ int main() {
       }
     }
   }
+
+  // Two CTAs for the same channel must keep their compacted outliers and staged frames separate.
+  constexpr int pairElements = ncclZipSlicesPerChunk * elements;
+  for (int i = 0; i < 3 * pairElements; ++i) {
+    float value = i / elements % 2 == 0 ? 1.0f + (i % 5) : 256.0f + 4.0f * (i % 7);
+    input[i] = __bfloat16_as_ushort(__float2bfloat16(value));
+  }
+  dim3 slices(1, ncclZipSlicesPerChunk);
+  processFrame<SegmentOp::Encode><<<slices, workers, scratch>>>(
+      comm, input, elements, nullptr, src, nullptr, Format::Compressed, nullptr, nullptr, capacity);
+  processFrame<SegmentOp::Dre><<<slices, workers, scratch>>>(
+      comm, input + pairElements, elements, src, dst, nullptr, Format::Compressed, sigma, staged, capacity);
+  processFrame<SegmentOp::Copy><<<slices, workers, scratch>>>(
+      comm, input + 2 * pairElements, elements, dst, nullptr, dense, Format::Raw, nullptr, nullptr, capacity);
+  check(cudaDeviceSynchronize());
+  for (int i = 0; i < pairElements; ++i) {
+    auto sum = __float2bfloat16(__bfloat162float(__ushort_as_bfloat16(input[i])) +
+                               __bfloat162float(__ushort_as_bfloat16(input[pairElements + i])));
+    sum = __float2bfloat16(__bfloat162float(sum) + __bfloat162float(__ushort_as_bfloat16(input[2 * pairElements + i])));
+    if (dense[i] != __bfloat16_as_ushort(sum)) return 8;
+  }
   check(cudaFree(sigma));
   check(cudaFree(staged));
   check(cudaFreeHost(hostSrc));
-  puts("PASS: 32-warp compaction, all nine frame transitions with host staging, BF16 results, sparse slots and device sigma");
+  puts("PASS: compaction, frame transitions, BF16 results, device sigma, dual-slice staging and shared FIFO wraparound");
 }

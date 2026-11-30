@@ -55,6 +55,7 @@ struct ncclTuningResult_t {
 };
 
 struct ncclTuningInput_t {
+  bool zipccl = false;
   struct ncclComm* comm;
   uint64_t tuningMask;
   ncclFunc_t func;

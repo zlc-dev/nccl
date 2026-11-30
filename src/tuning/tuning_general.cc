@@ -140,6 +140,8 @@ ncclResult_t ncclTuningSetThreadThresholds(struct ncclComm* comm) {
 
 ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
   int nc = input->comm->nChannels;
+  if (input->zipccl && input->comm->zipMinChannels != 0 && result->algo == NCCL_ALGO_RING)
+    nc = input->comm->zipMaxChannels;
   int nt = input->comm->tuningContext.maxThreads[result->algo][result->proto];
   int threadThreshold = input->comm->tuningContext.threadThresholds[result->algo][result->proto];
   if (result->algo == NCCL_ALGO_COLLNET_DIRECT) {

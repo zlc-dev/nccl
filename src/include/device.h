@@ -234,6 +234,7 @@ struct ncclNvls {
 #endif
 
 #define NCCL_CONN_ZIPCCL 2
+constexpr int ncclZipSlicesPerChunk = 2;
 #define NCCL_MAX_CONNS 3
 constexpr int ncclZipMinSliceBytes = 512 << 10;
 constexpr int ncclZipRawSliceBytes = 1 << 20;
@@ -519,8 +520,9 @@ struct alignas(16) ncclKernelCommAndChannels {
   struct ncclKernelComm comm;
   struct ncclDevChannel channels[MAXCHANNELS];
   ncclZipStats zipStats;
-  uint8_t* zipOutlierSlots; // One byte per BF16 element per logical channel.
-  uint8_t* zipRecvFrames; // One staging slot per channel when SHM staging is enabled.
+  uint8_t* zipOutlierSlots; // One workspace per channel and slice.
+  uint8_t* zipRecvFrames; // One staging slot per channel and slice when needed.
+  unsigned zipCompletedSlices[MAXCHANNELS];
 };
 
 enum ncclDevWorkStorageType : uint8_t {

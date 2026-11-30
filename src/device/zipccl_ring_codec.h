@@ -148,13 +148,14 @@ struct ZipCclRingProcess {
   intptr_t inpIx, outIx;
   int eltN;
   template<int Slices, int, int, int, int, int, int>
-  __device__ void operator()(int tid, int workers, int slice, int fifoElements, int nSrcs, void** srcs,
+  __device__ void operator()(int tid, int workers, int, int fifoElements, int nSrcs, void** srcs,
                              int nDsts, void** dsts, int32_t* sizes, uint32_t, uint32_t) {
     using namespace ncclZipRing;
     // Use the Simple slice partition in units of original BF16 elements.
     constexpr int rawSliceElements = ncclZipRawSliceBytes / sizeof(uint16_t);
-    int sliceSize = max(divUp(eltN, 16 * Slices) * 16, rawSliceElements / 32);
-    int begin = min(eltN, slice * sliceSize);
+    static_assert(Slices == 1, "Each ZipCCL CTA handles one slice");
+    int sliceSize = max(divUp(eltN, 16 * ncclZipSlicesPerChunk) * 16, rawSliceElements / 32);
+    int begin = min(eltN, int(blockIdx.y) * sliceSize);
     int n = min(sliceSize, eltN - begin);
     if ((Stage != 0 && !nSrcs) || (Stage != 2 && !nDsts)) return;
     const auto* local = static_cast<const uint16_t*>(work->sendbuff) + inpIx + begin;
@@ -165,7 +166,8 @@ struct ZipCclRingProcess {
       if (prims->zipStageRecv()) {
         unsigned capacity = fifoElements * sizeof(uint16_t);
         auto* comm = reinterpret_cast<const ncclKernelCommAndChannels*>(ncclShmem.args.comm);
-        auto* staged = comm->zipRecvFrames + size_t(ncclShmem.channelId) * capacity;
+        size_t slot = size_t(ncclShmem.channelId) * ncclZipSlicesPerChunk + blockIdx.y;
+        auto* staged = comm->zipRecvFrames + slot * capacity;
         src = stageFrame(*prims, tid, workers, src, staged, capacity);
       }
     }
