@@ -686,7 +686,7 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       // For example, comm's min/max CTAs set to [8, 32] and config only set maxCTAs=4.
       // We would have task->minCTAs=8 and task->maxCTAs=4.
       if (task->zipccl && comm->zipMinChannels != 0) {
-        task->nMaxChannels = std::clamp<int>(task->nMaxChannels, comm->zipMinChannels, comm->zipMaxChannels);
+        task->nMaxChannels = std::min(std::max<int>(task->nMaxChannels, comm->zipMinChannels), comm->zipMaxChannels);
       } else {
         task->nMaxChannels = std::max<int>(task->nMaxChannels, task->minCTAs);
         task->nMaxChannels = std::min<int>(task->nMaxChannels, task->maxCTAs);

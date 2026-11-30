@@ -497,8 +497,8 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
     if (zipMin > 0 || zipMax > 0) {
       const int channelLimit = comm->sharedRes->owner == comm ? MAXCHANNELS : comm->sharedRes->tpNChannels;
       const int maxChannels = zipMax > 0 ? std::min<int64_t>(zipMax, channelLimit) : channelLimit;
-      comm->zipMinChannels = std::clamp<int64_t>(zipMin, 1, maxChannels);
-      comm->zipMaxChannels = std::clamp(nChannels, comm->zipMinChannels, maxChannels);
+      comm->zipMinChannels = std::min<int64_t>(std::max<int64_t>(zipMin, 1), maxChannels);
+      comm->zipMaxChannels = std::min(std::max(nChannels, comm->zipMinChannels), maxChannels);
     }
   }
 
