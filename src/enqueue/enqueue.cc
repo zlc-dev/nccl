@@ -32,6 +32,7 @@
 NCCL_PARAM(L1SharedMemoryCarveout, "L1_SHARED_MEMORY_CARVEOUT", 0);
 NCCL_PARAM(AllgathervEnable, "ALLGATHERV_ENABLE", 1);
 NCCL_PARAM(EnqueueRearchEnable, "ENQUEUE_REARCH_ENABLE", 0);
+NCCL_PARAM(ZipCtas, "ZIP_CTAS", 0);
 NCCL_PARAM(SymCeThreshold, "SYM_CE_THRESHOLD", 8 * 1024 * 1024);
 NCCL_PARAM(P2pPerChannelRegNetBw, "P2P_PER_CHANNEL_REG_NET_BW", /*GB/s*/ -1); // -1 = full network bw
 
@@ -653,6 +654,7 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
 static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan,
                                             struct ncclKernelPlanBudget* budget) {
   struct ncclKernelPlanner* planner = &comm->planner;
+  const int64_t requestedZipCtas = ncclParamZipCtas();
   // Estimate number of tasks that will fit in this plan.
   int nPlanColls = 0;
   size_t trafficBytes[2 * 2] = {0, 0, 0, 0}; // [collnet][nvls]
@@ -755,36 +757,48 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       size_t cells = divUp(task->count * elementSize, cellSize);
       size_t trafficPerElement = elementSize * trafficPerByte;
       size_t trafficPerCell = cellSize * trafficPerByte;
-      size_t cellsPerChannel = std::min(cells, divUp(trafficPerChannel, trafficPerCell));
+      size_t cellsPerChannel;
       size_t cellsLo;
-      if (channelId + 1 == nMaxChannels[kind]) {
-        // On last channel everything goes to "lo"
-        cellsLo = cells;
+      size_t cellsHi;
+      int nMidChannels;
+      if (task->zipccl && requestedZipCtas > 0) {
+        // ZipCCL owns this plan. Reserve at least one cell for every active channel.
+        const int zipChannels = std::min<size_t>(cells, std::min<int64_t>(requestedZipCtas, comm->nChannels));
+        cellsPerChannel = cells / zipChannels;
+        cellsLo = cellsPerChannel;
+        nMidChannels = std::max(0, zipChannels - 2);
+        cellsHi = cells - cellsLo - nMidChannels * cellsPerChannel;
       } else {
-        cellsLo = std::min(cells, divUp((trafficPerChannel - currentTraffic), trafficPerCell));
-      }
-      int nMidChannels = (cells - cellsLo) / cellsPerChannel;
-      size_t cellsHi = (cells - cellsLo) % cellsPerChannel;
-      int nChannels = (cellsLo != 0 ? 1 : 0) + nMidChannels + (cellsHi != 0 ? 1 : 0);
-      if (nMaxChannels[kind] < channelId + nChannels) {
-        // Overflowed available channels
-        nMidChannels = nMaxChannels[kind] - channelId - 2;
-        cellsPerChannel = (cells - cellsLo) / (nMidChannels + 1);
-        cellsHi = cellsPerChannel + (cells - cellsLo) % (nMidChannels + 1);
-      }
-      if (cellsHi == 0 && nMidChannels != 0) {
-        cellsHi = cellsPerChannel;
-        nMidChannels -= 1;
-      }
-      if (cellsLo == 0) {
-        // Least channel skipped. Make the next channel the new least.
-        channelId += 1;
-        if (nMidChannels == 0) {
-          cellsLo = cellsHi;
-          cellsHi = 0;
+        cellsPerChannel = std::min(cells, divUp(trafficPerChannel, trafficPerCell));
+        if (channelId + 1 == nMaxChannels[kind]) {
+          // On last channel everything goes to "lo"
+          cellsLo = cells;
         } else {
-          cellsLo = cellsPerChannel;
+          cellsLo = std::min(cells, divUp((trafficPerChannel - currentTraffic), trafficPerCell));
+        }
+        nMidChannels = (cells - cellsLo) / cellsPerChannel;
+        cellsHi = (cells - cellsLo) % cellsPerChannel;
+        int nChannels = (cellsLo != 0 ? 1 : 0) + nMidChannels + (cellsHi != 0 ? 1 : 0);
+        if (nMaxChannels[kind] < channelId + nChannels) {
+          // Overflowed available channels
+          nMidChannels = nMaxChannels[kind] - channelId - 2;
+          cellsPerChannel = (cells - cellsLo) / (nMidChannels + 1);
+          cellsHi = cellsPerChannel + (cells - cellsLo) % (nMidChannels + 1);
+        }
+        if (cellsHi == 0 && nMidChannels != 0) {
+          cellsHi = cellsPerChannel;
           nMidChannels -= 1;
+        }
+        if (cellsLo == 0) {
+          // Least channel skipped. Make the next channel the new least.
+          channelId += 1;
+          if (nMidChannels == 0) {
+            cellsLo = cellsHi;
+            cellsHi = 0;
+          } else {
+            cellsLo = cellsPerChannel;
+            nMidChannels -= 1;
+          }
         }
       }
       size_t countMid = nMidChannels != 0 ? cellsPerChannel * elementsPerCell : 0;
@@ -792,7 +806,7 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       size_t countHi = cellsHi * elementsPerCell;
       (countHi != 0 ? countHi : countLo) -= cells * elementsPerCell - task->count;
 
-      nChannels = (countLo != 0 ? 1 : 0) + nMidChannels + (cellsHi != 0 ? 1 : 0);
+      int nChannels = (countLo != 0 ? 1 : 0) + nMidChannels + (cellsHi != 0 ? 1 : 0);
 
       // Update number of channels propagated to the profiler
       task->nChannels = (uint8_t)nChannels;
@@ -1753,11 +1767,13 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
           if (planner->nTasksColl != 0) {
             NCCLCHECKGOTO(scheduleCollTasksToPlan(comm, plan, &budget), result, failure);
           }
-          if (planner->nTasksColl == 0 && planner->nTasksBcast != 0) {
+          const auto* coll = ncclIntruQueueHead(&plan->collTaskQueue);
+          const bool fixedZipCtas = coll && coll->zipccl && ncclParamZipCtas() > 0;
+          if (!fixedZipCtas && planner->nTasksColl == 0 && planner->nTasksBcast != 0) {
             NCCLCHECKGOTO(ncclScheduleBcastTasksToPlan(comm, plan, &budget), result, failure);
           }
           // And only drain p2p tasks once colls are depleted.
-          if (planner->nTasksColl == 0 && planner->nTasksBcast == 0 && planner->nTasksP2p != 0) {
+          if (!fixedZipCtas && planner->nTasksColl == 0 && planner->nTasksBcast == 0 && planner->nTasksP2p != 0) {
             NCCLCHECKGOTO(scheduleP2pTasksToPlan(comm, &p2pEpoch, &p2pRound, plan, &budget), result, failure);
           }
         }
