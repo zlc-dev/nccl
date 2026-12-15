@@ -140,8 +140,7 @@ ncclResult_t ncclTuningSetThreadThresholds(struct ncclComm* comm) {
 
 ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct ncclTuningResult_t* const result) {
   int nc = input->comm->nChannels;
-  if (input->zipccl && input->comm->zipMinChannels != 0 && result->algo == NCCL_ALGO_RING)
-    nc = input->comm->zipMaxChannels;
+  if (input->zipccl && (result->algo != NCCL_ALGO_RING || result->proto != NCCL_PROTO_SIMPLE)) return ncclInvalidUsage;
   int nt = input->comm->tuningContext.maxThreads[result->algo][result->proto];
   int threadThreshold = input->comm->tuningContext.threadThresholds[result->algo][result->proto];
   if (result->algo == NCCL_ALGO_COLLNET_DIRECT) {
@@ -168,6 +167,8 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
     nc = input->comm->nvlsChannels;
   } else {
     // Ring/Tree/one-RPN PAT channel tuning
+    // A slower channel needs less work to justify keeping it active.
+    if (input->zipccl) threadThreshold = int(threadThreshold * ncclZipRingEfficiency + 0.5f);
     while (input->nBytes < nc * nt * threadThreshold) {
       if (nc >= 2) nc--;
       else break;
@@ -195,7 +196,7 @@ ncclResult_t ncclTuningGetChannels(struct ncclTuningInput_t* const input, struct
     result->maxChannels = nc;
   }
   result->nChannels = nc;
-  result->nWarps = nt / WARP_SIZE;
+  result->nWarps = input->zipccl ? ncclZipTotalWarps : nt / WARP_SIZE;
   TRACE(NCCL_TUNING, "nChannels: %d, nWarps: %d", result->nChannels, result->nWarps);
   return ncclSuccess;
 }

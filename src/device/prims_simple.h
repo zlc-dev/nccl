@@ -322,11 +322,6 @@ public:
     int prev = ncclShmem.channel.ring.prev;
     return ncclShmem.channel.peers[prev]->recv[NCCL_CONN_ZIPCCL].flags & ncclZipStageRecv;
   }
-  __device__ __forceinline__ void* codecScratch() {
-    // The codec is collective over all process() workers, so every worker must
-    // address the same scratch slot rather than its own warp's slot.
-    return ncclScratchForWarp(0);
-  }
   static inline __device__ void sendPeerNotify(int peer, int connIndex, int steps) {
     ncclDevChannelPeer* peerPtr = ncclShmem.channel.peers[peer];
     peerPtr->send[connIndex].step += steps;

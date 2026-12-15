@@ -36,51 +36,53 @@ __device__ inline unsigned window(float sigma) {
   return 127 + lo + (erff(256*x) - erff(2*x) > erff(128*x) - erff(x));
 }
 
-struct Payload {
-  EncodedInput src;
-  EncodedOutput dst;
-  const uint16_t* local;
-  unsigned n, base, next;
-  unsigned* counter;
-};
-
 template<SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
-__device__ __noinline__ void transform(const Payload& a, unsigned tid, unsigned char* scratch) {
+__device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, const uint16_t* local,
+                                      unsigned n, unsigned base, unsigned next, unsigned* counter) {
+  const auto layout = FrameLayout(n);
+  EncodedInput src{};
+  EncodedOutput dst{};
+  if constexpr (Op != SegmentOp::Encode) src = MakeInput(input, layout);
+  if constexpr (Op != SegmentOp::Copy) dst = MakeOutput(output, layout);
+  else dst.code_mantissa = output;
+
+  // All worker warps share one scratch arena, with indices after the segment tiles.
+  auto* scratch = static_cast<unsigned char*>(ncclScratchForWarp(0));
+  const unsigned tid = threadIdx.x;
   constexpr unsigned stride = ncclZipCtasPerChannel * ncclZipWorkerWarps;
   const unsigned warp = tid / 32, lane = tid % 32;
   const unsigned first = warp * ncclZipCtasPerChannel + blockIdx.y;
-  const unsigned segments = (a.n + 1023) / 1024;
+  const unsigned segments = layout.segments;
   auto* buf = scratch + warp * kSegmentScratchBytes;
   auto* indices = reinterpret_cast<unsigned*>(scratch + ncclZipWorkerWarps * kSegmentScratchBytes)
                   + warp * kIndicesPerWarp;
   if constexpr (Op != SegmentOp::Encode) {
     unsigned index = first + lane * stride;
-    if (index < segments) indices[lane] = a.src.segment_indices[index];
+    if (index < segments) indices[lane] = src.segment_indices[index];
     __syncwarp();
   }
-  const bool aligned = !(reinterpret_cast<uintptr_t>(a.local) & 15) &&
-      (Op != SegmentOp::Copy || !(reinterpret_cast<uintptr_t>(a.dst.code_mantissa) & 15));
-  const unsigned full = aligned ? a.n / kDreValuesPerWarp : 0;
+  const bool aligned = !(reinterpret_cast<uintptr_t>(local) & 15) &&
+      (Op != SegmentOp::Copy || !(reinterpret_cast<uintptr_t>(output) & 15));
+  const unsigned full = aligned ? n / kDreValuesPerWarp : 0;
   unsigned seg = first, r = 0;
   for (; seg < full; seg += stride, ++r) {
     const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[r];
-    ProcessSegment<true, Op, InputWindow, OutputWindow>(a.src, a.base, a.local, a.n, a.next, a.dst,
-                                                      seg, entry, buf, a.counter);
+    ProcessSegment<true, Op, InputWindow, OutputWindow>(src, base, local, n, next, dst, seg, entry, buf, counter);
   }
   for (; seg < segments; seg += stride, ++r) {
     const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[r];
-    ProcessSegment<false, Op, InputWindow, OutputWindow>(a.src, a.base, a.local, a.n, a.next, a.dst,
-                                                       seg, entry, buf, a.counter);
+    ProcessSegment<false, Op, InputWindow, OutputWindow>(src, base, local, n, next, dst, seg, entry, buf, counter);
   }
 }
 
 template<SegmentOp Op, WindowParity InputWindow>
-__device__ inline void dispatch(const Payload& a, unsigned tid, unsigned char* scratch) {
+__device__ __forceinline__ void dispatch(const uint8_t* input, uint8_t* output, const uint16_t* local,
+                                         unsigned n, unsigned base, unsigned next, unsigned* counter) {
   if constexpr (Op != SegmentOp::Copy) {
-    if (a.next >= 128) return transform<Op, InputWindow, WindowRange::High>(a, tid, scratch);
-    if (a.next > 121) return transform<Op, InputWindow, WindowRange::Cross>(a, tid, scratch);
+    if (next >= 128) return transform<Op, InputWindow, WindowRange::High>(input, output, local, n, base, next, counter);
+    if (next > 121) return transform<Op, InputWindow, WindowRange::Cross>(input, output, local, n, base, next, counter);
   }
-  transform<Op, InputWindow, WindowRange::Low>(a, tid, scratch);
+  transform<Op, InputWindow, WindowRange::Low>(input, output, local, n, base, next, counter);
 }
 
 template<SegmentOp Op, class P>
@@ -101,16 +103,11 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
     join<true>(p, tid, state);
   }
   if (ncclShmem.aborted) return 0;
-  auto layout = FrameLayout(n);
-  auto* scratch = static_cast<unsigned char*>(p.codecScratch());
-  Payload a{};
-  a.local = local;
-  a.n = n;
-  a.counter = &state.outlierBytes[slice];
-  if constexpr (decode) {
-    a.src = MakeInput(reinterpret_cast<const uint8_t*>(src + 1), layout);
-    a.base = src->base;
-  }
+  const auto* input = decode ? reinterpret_cast<const uint8_t*>(src + 1) : nullptr;
+  auto* output = encode ? reinterpret_cast<uint8_t*>(dst + 1) : reinterpret_cast<uint8_t*>(dense);
+  auto* counter = &state.outlierBytes[slice];
+  const unsigned base = decode ? src->base : 0;
+  unsigned next = 0;
   float sigma = 0;
   unsigned contributors = 1;
   if constexpr (encode) {
@@ -121,22 +118,18 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
         sigma = hypotf(src->sigma, sigma);
         if (leader) contributors += src->contributors;
       }
-      a.next = window(sigma);
+      next = window(sigma);
     }
-    a.next = __shfl_sync(0xffffffffu, a.next, 0);
-    a.dst = MakeOutput(reinterpret_cast<uint8_t*>(dst + 1), layout);
-  } else {
-    a.dst.code_mantissa = reinterpret_cast<uint8_t*>(dense);
+    next = __shfl_sync(0xffffffffu, next, 0);
   }
-  if constexpr (!decode) dispatch<Op, WindowParity::Even>(a, tid, scratch);
-  else if (a.base & 1) dispatch<Op, WindowParity::Odd>(a, tid, scratch);
-  else dispatch<Op, WindowParity::Even>(a, tid, scratch);
+  if (base & 1) dispatch<Op, WindowParity::Odd>(input, output, local, n, base, next, counter);
+  else dispatch<Op, WindowParity::Even>(input, output, local, n, base, next, counter);
   join<false>(p, tid, state);
   if (leader && encode && !ncclShmem.aborted) {
-    unsigned bytes = sizeof(RingFrameHeader) + layout.outliers + *a.counter;
-    *dst = {n, contributors, uint16_t(a.next), 0, sigma, bytes};
+    unsigned bytes = sizeof(RingFrameHeader) + FrameLayout(n).outliers + *counter;
+    *dst = {n, contributors, uint16_t(next), 0, sigma, bytes};
     // Initially zero. Both CTAs must join on the next slice before reusing this counter.
-    *a.counter = 0;
+    *counter = 0;
     return bytes;
   }
   return 0;

@@ -11,7 +11,6 @@
 #include "enqueue.h"
 #include "enqueue/task_sched.h"
 #include "transport.h"
-#include "channel.h"
 #include "bootstrap.h"
 #include "ce_coll.h"
 #include "profiler.h"
@@ -278,37 +277,20 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
     }
   }
   if (algoNeedConnect[ncclZipRingConnectSlot] && !comm->zipRingConnected) {
-    // Extend only the ZipCCL Ring by repeating existing routes in unused channel slots.
     auto* device = reinterpret_cast<ncclKernelCommAndChannels*>(comm->devComm);
-    for (int c = comm->nChannels; c < comm->zipMaxChannels; ++c) {
-      NCCLCHECK(initChannel(comm, c));
-      auto& channel = comm->channels[c];
-      const auto& source = comm->channels[c % comm->nChannels].ring;
-      channel.ring.prev = source.prev;
-      channel.ring.next = source.next;
-      channel.ring.index = source.index;
-      std::copy_n(source.userRanks, comm->nRanks, channel.ring.userRanks);
-      std::copy_n(source.rankToIndex, comm->nRanks, channel.ring.rankToIndex);
-      NCCLCHECK(ncclCudaMemcpy(channel.devRingUserRanks, channel.ring.userRanks, comm->nRanks));
-      auto deviceRing = channel.ring;
-      deviceRing.userRanks = channel.devRingUserRanks;
-      deviceRing.rankToIndex = nullptr;
-      NCCLCHECK(ncclCudaMemcpy(&device->channels[c].ring, &deviceRing, 1));
-      NCCLCHECK(ncclCudaMemcpy(&device->channels[c].peers, &channel.devPeers, 1));
-    }
-    for (int c = 0; c < comm->zipMaxChannels; ++c) {
+    for (int c = 0; c < comm->nChannels; ++c) {
       ncclRing* ring = &comm->channels[c].ring;
       NCCLCHECK(ncclTransportP2pConnect(comm, c, 1, &ring->prev, 1, &ring->next, NCCL_CONN_ZIPCCL));
     }
     NCCLCHECK(ncclTransportP2pSetup(comm, &comm->graphs[NCCL_ALGO_RING], NCCL_CONN_ZIPCCL));
     bool stageRecv = false;
-    for (int c = 0; c < comm->zipMaxChannels; ++c) {
+    for (int c = 0; c < comm->nChannels; ++c) {
       const auto& channel = comm->channels[c];
       const auto& recv = channel.peers[channel.ring.prev]->recv[NCCL_CONN_ZIPCCL];
       stageRecv |= (recv.conn.flags & ncclZipStageRecv) != 0;
     }
     if (stageRecv) {
-      const size_t sliceCount = comm->zipMaxChannels;
+      const size_t sliceCount = comm->nChannels;
       constexpr size_t frameCapacity = ncclZipStepBytes * REDUCESCATTER_SLICESTEPS;
       uint8_t* frames;
       NCCLCHECK(ncclCudaMalloc(&frames, sliceCount * frameCapacity, comm->memManager));

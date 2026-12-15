@@ -199,6 +199,20 @@ __device__ __forceinline__ uint8_t* FinishSegment(EncodedOutput dst, unsigned se
     return dst.outliers + __shfl_sync(0xffffffffu, off, 31);
 }
 
+// Exchange B[i] with A[i+4] so each group of eight lanes stores 128 contiguous
+// bytes per instruction while keeping A[i], B[i] adjacent in the frame.
+__device__ __forceinline__ void StoreMantissa(uint8_t* dst, unsigned word, uint4 a, uint4 b) {
+    const bool upper = word & 4u;
+    const uint4 send = upper ? a : b;
+    const uint4 recv = make_uint4(__shfl_xor_sync(0xffffffffu, send.x, 4),
+                                  __shfl_xor_sync(0xffffffffu, send.y, 4),
+                                  __shfl_xor_sync(0xffffffffu, send.z, 4),
+                                  __shfl_xor_sync(0xffffffffu, send.w, 4));
+    auto* out = reinterpret_cast<uint4*>(dst) + (word & ~4u) * 2 + unsigned(upper);
+    out[0] = upper ? recv : a;
+    out[8] = upper ? b : recv;
+}
+
 template<bool Full, SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
 __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, const uint16_t* b,
         unsigned n, unsigned next, EncodedOutput dst, unsigned seg, unsigned entry,
@@ -333,14 +347,13 @@ __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, 
         __syncwarp();
         return;
     }
+    // Release fixed-stream results before reserving variable-length outlier storage.
+    StoreMantissa(dst.code_mantissa, word, out_low[0], out_low[1]);
+    dst.codes_2bit[word] = make_uint2(out_d[0], out_d[1]);
+    dst.signs[word] = out_sign;
     const unsigned size = __popc(exceptions);
     const unsigned reserved = SegmentStorageBytes(__reduce_add_sync(0xffffffffu, size));
     const unsigned prior = ReserveSegment(state, reserved);
-    auto* out = reinterpret_cast<uint4*>(dst.code_mantissa) + word * 2;
-    out[0] = out_low[0];
-    out[1] = out_low[1];
-    dst.codes_2bit[word] = make_uint2(out_d[0], out_d[1]);
-    dst.signs[word] = out_sign;
     unsigned pos = WarpExclusivePrefix(size);
     auto* slot = FinishSegment(dst, seg, reserved, prior);
     while (exceptions) {

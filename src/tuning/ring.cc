@@ -135,6 +135,7 @@ ncclResult_t ncclTuningRingModelSim(struct ncclTuningInput_t* const inputs, stru
     }
     lat *= plateauFactor; // Plateau effect of ring
   }
+  if (inputs->zipccl && tuning->proto == NCCL_PROTO_SIMPLE) bw *= ncclZipRingEfficiency;
   tuning->timeUs = ncclTuningGetTime(inputs, tuning->algo, &lat, &bw);
   return ret;
 }

@@ -212,10 +212,9 @@ static void populateCommNetAttrs(struct ncclComm* comm, struct ncclConnector* co
     size_t maxConcPeers = (NCCL_MAX_TREE_ARITY - 1) * 2;
     if (comm->nRanks < maxConcPeers) maxConcPeers = comm->nRanks;
     netAttr->sendCommAttr.maxConcurrentPeers = maxConcPeers;
-    const int channels = conn->connIndex == NCCL_CONN_ZIPCCL ? comm->zipMaxChannels : comm->nChannels;
-    netAttr->sendCommAttr.maxFlowsPerPeer = channels;
+    netAttr->sendCommAttr.maxFlowsPerPeer = comm->nChannels;
     netAttr->recvCommAttr.maxConcurrentPeers = maxConcPeers;
-    netAttr->recvCommAttr.maxFlowsPerPeer = channels;
+    netAttr->recvCommAttr.maxFlowsPerPeer = comm->nChannels;
   }
 }
 
