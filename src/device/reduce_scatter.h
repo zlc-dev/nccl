@@ -34,7 +34,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
                                                            work->recvbuff, work->redOpArg, 0, connIndex, connIndex);
   using Codec = ReduceScatterRingCodec<T, RedOp, Proto>;
 #ifdef ZIPCCL_STAGE_TIMING
-  bool measure = Zip && tid == 0;
+  bool measure = Zip && tid == 0 && blockIdx.y == 0;
   unsigned long long encodeNs = 0, dreNs = 0, drcNs = 0;
   unsigned chunks = 0;
 #endif
@@ -86,22 +86,22 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     // Synchronize the participating threads, including the post roles.
     barrier_sync(15, nthreads);
     if (measure) {
-      size_t total = size_t(chunks) * nranks;
+      size_t total = size_t(chunks) * nranks * ncclZipSlicesPerChunk;
       for (int i = 0; i < ZipSliceTrace::capacity && size_t(i) < total; ++i) {
         const auto& t = zipTraceBuffer()[i];
-        int hop = i % nranks;
+        int hop = (i / ncclZipSlicesPerChunk) % nranks;
         printf("ZIP_SLICE rank=%d channel=%d row=%d total=%llu hop=%d slice=%d raw_bytes=%d "
                "recv=%llu,%llu send=%llu,%llu codec=%llu,%llu post=%llu,%llu\n",
                ncclShmem.comm.rank, int(ncclShmem.channelId), i, (unsigned long long)total,
-               hop, int(blockIdx.y), t.rawBytes, hop ? t.recvBegin : 0ull, hop ? t.recvEnd : 0ull,
+               hop, i % ncclZipSlicesPerChunk, t.rawBytes, hop ? t.recvBegin : 0ull, hop ? t.recvEnd : 0ull,
                hop < nranks-1 ? t.sendBegin : 0ull, hop < nranks-1 ? t.sendEnd : 0ull,
                t.codecBegin, t.codecEnd, t.postBegin, t.postEnd);
       }
     }
   }
   if (measure)
-    printf("ZIP_STAGE rank=%d channel=%d slice=%d chunks=%u encode_ns=%llu dre_ns=%llu drc_ns=%llu\n",
-           ncclShmem.comm.rank, int(ncclShmem.channelId), int(blockIdx.y), chunks, encodeNs, dreNs, drcNs);
+    printf("ZIP_STAGE rank=%d channel=%d chunks=%u encode_ns=%llu dre_ns=%llu drc_ns=%llu\n",
+           ncclShmem.comm.rank, int(ncclShmem.channelId), chunks, encodeNs, dreNs, drcNs);
 #endif
 }
 } // namespace
@@ -112,7 +112,7 @@ struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_S
     using Proto = ProtoSimple<REDUCESCATTER_CHUNKSTEPS / REDUCESCATTER_SLICESTEPS, REDUCESCATTER_SLICESTEPS>;
     if constexpr (ReduceScatterRingCodec<T, RedOp, Proto>::IsEncoded) {
       if (work->zipccl) {
-        runRing<T, RedOp, ProtoSimple<1, REDUCESCATTER_SLICESTEPS>, true>(tid, nthreads, work);
+        runRing<T, RedOp, Proto, true>(tid, nthreads, work);
         return;
       }
     }

@@ -6,7 +6,6 @@
  *************************************************************************/
 
 #include "group.h"
-#include "zipccl_frame.h"
 #include "zipccl_p2p.h"
 #include "debug.h"
 #include "enqueue.h"
@@ -308,15 +307,8 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
       const auto& recv = channel.peers[channel.ring.prev]->recv[NCCL_CONN_ZIPCCL];
       stageRecv |= (recv.conn.flags & ncclZipStageRecv) != 0;
     }
-    uint8_t* slots;
-    const size_t sliceCount = size_t(comm->zipMaxChannels) * ncclZipSlicesPerChunk;
-    constexpr size_t elements = ncclZipRawSliceBytes / sizeof(uint16_t);
-    static_assert(elements % zipccl::kElementsPerBlock == 0, "Ring workspace must hold whole blocks");
-    NCCLCHECK(ncclCudaMalloc(&slots, sliceCount * zipccl::device::RingWorkspaceBytes(elements),
-                             comm->memManager));
-    ncclCommPushCudaFree(comm, slots);
-    NCCLCHECK(ncclCudaMemcpy(&device->zipOutlierSlots, &slots, 1));
     if (stageRecv) {
+      const size_t sliceCount = comm->zipMaxChannels;
       constexpr size_t frameCapacity = ncclZipStepBytes * REDUCESCATTER_SLICESTEPS;
       uint8_t* frames;
       NCCLCHECK(ncclCudaMalloc(&frames, sliceCount * frameCapacity, comm->memManager));

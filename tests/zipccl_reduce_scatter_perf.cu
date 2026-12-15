@@ -23,6 +23,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef ZIPCCL_BENCH_MPI
+#include <mpi.h>
+#endif
+
 namespace {
 using BF = __nv_bfloat16;
 
@@ -51,11 +55,15 @@ void usage() {
   puts("zipccl_reduce_scatter_perf [-g GPUs] [-b minBytes] [-e maxBytes] [-f factor]\n"
        "  [-w warmups] [-n iterations] [-c 0|1] [--sigma stddev] [--seed integer] [--native]\n"
        "  [--mix separate|grouped] alternates AllGather and ReduceScatter on the same stream.\n"
-       "Without --sigma, generate inputs at sigma=0.02 and let ZipCCL estimate it.\n"
+       "Without --sigma, generate inputs at sigma=0.02 and supply that device scalar.\n"
        "--all-outliers uses positive BF16 inputs and supplies device sigma=0 to ZipCCL.\n"
        "Sizes are total uncompressed send bytes per GPU. K/M/G use powers of 1024.\n"
-       "Each GPU receives size / GPUs bytes. BF16 Sum, out-of-place.\n"
-       "Launches one process per GPU on the local node.");
+       "Each GPU receives size / GPUs bytes. BF16 Sum, out-of-place.");
+#ifdef ZIPCCL_BENCH_MPI
+  puts("Launch with mpirun, one process per GPU. -g defaults to the MPI world size.");
+#else
+  puts("Launches one process per GPU on the local node.");
+#endif
 }
 
 unsigned long long number(const std::string& s, bool sizes = false) {
@@ -76,8 +84,9 @@ unsigned long long number(const std::string& s, bool sizes = false) {
   return value << shift;
 }
 
-Options parse(int argc, char** argv) {
+Options parse(int argc, char** argv, int defaultGpus = 4) {
   Options o;
+  o.gpus = defaultGpus;
   for (int i = 1; i < argc; ++i) {
     std::string key = argv[i];
     if (key == "-h" || key == "--help") { usage(); std::exit(0); }
@@ -221,6 +230,7 @@ struct RankResult {
   unsigned long long wrong;
 };
 
+#ifndef ZIPCCL_BENCH_MPI
 struct SharedRun {
   pthread_barrier_t barrier;
   ncclUniqueId id;
@@ -231,7 +241,55 @@ struct SharedRun {
     if (result != 0 && result != PTHREAD_BARRIER_SERIAL_THREAD)
       throw std::runtime_error(std::string("pthread_barrier_wait: ") + std::strerror(result));
   }
+
+  ncclUniqueId uniqueId(int rank) {
+    if (rank == 0) CHECK(ncclGetUniqueId(&id));
+    wait();
+    return id;
+  }
+
+  RankResult collect(int rank, int ranks, RankResult local) {
+    results[rank] = local;
+    wait();
+    RankResult total{};
+    if (rank == 0) {
+      for (int r = 0; r < ranks; ++r) {
+        total.seconds = std::max(total.seconds, results[r].seconds);
+        total.wrong += results[r].wrong;
+      }
+    }
+    return total;
+  }
 };
+
+#else
+void checkMpi(int result, const char* call) {
+  if (result == MPI_SUCCESS) return;
+  char message[MPI_MAX_ERROR_STRING];
+  int length;
+  MPI_Error_string(result, message, &length);
+  throw std::runtime_error(std::string(call) + ": " + std::string(message, length));
+}
+#define CHECK_MPI(call) checkMpi((call), #call)
+
+struct MpiRun {
+  void wait() { CHECK_MPI(MPI_Barrier(MPI_COMM_WORLD)); }
+
+  ncclUniqueId uniqueId(int rank) {
+    ncclUniqueId id{};
+    if (rank == 0) CHECK(ncclGetUniqueId(&id));
+    CHECK_MPI(MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD));
+    return id;
+  }
+
+  RankResult collect(int, int, RankResult local) {
+    RankResult total{};
+    CHECK_MPI(MPI_Reduce(&local.seconds, &total.seconds, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD));
+    CHECK_MPI(MPI_Reduce(&local.wrong, &total.wrong, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD));
+    return total;
+  }
+};
+#endif
 
 void collective(const Rank& p, size_t count, const Options& o) {
   if (o.mix == Mix::Grouped) CHECK(ncclGroupStart());
@@ -240,21 +298,20 @@ void collective(const Rank& p, size_t count, const Options& o) {
   if (o.native)
     CHECK(ncclReduceScatter(p.send, p.recv, count, ncclBfloat16, ncclSum, p.comm, p.stream));
   else
-    CHECK(ncclZipCCLReduceScatterWithSigma(p.send, p.recv, count, ncclBfloat16, ncclSum, p.comm, p.stream, p.sigma));
+    CHECK(ncclZipCCLReduceScatter(p.send, p.recv, count, ncclBfloat16, ncclSum, p.comm, p.stream, p.sigma));
   if (o.mix == Mix::Grouped) CHECK(ncclGroupEnd());
 }
 
-int runRank(const Options& o, int rank, SharedRun& shared) {
+template <typename Run>
+int runRank(const Options& o, int rank, int localRank, Run& shared) {
   const float scale = o.allOutliers ? 1.0f : o.sigma;
   int available;
   CHECK(cudaGetDeviceCount(&available));
-  if (o.gpus > available) throw std::runtime_error("requested more GPUs than are visible");
-
-  CHECK(cudaSetDevice(rank));
-  if (rank == 0) CHECK(ncclGetUniqueId(&shared.id));
-  shared.wait();
+  if (localRank >= available) throw std::runtime_error("local rank exceeds the number of visible GPUs");
+  CHECK(cudaSetDevice(localRank));
+  const auto id = shared.uniqueId(rank);
   Rank p{};
-  CHECK(ncclCommInitRank(&p.comm, o.gpus, shared.id, rank));
+  CHECK(ncclCommInitRank(&p.comm, o.gpus, id, rank));
 
   size_t maxCount = o.end / sizeof(BF) / o.gpus;
   CHECK(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking));
@@ -262,7 +319,7 @@ int runRank(const Options& o, int rank, SharedRun& shared) {
   CHECK(cudaMalloc(&p.recv, maxCount * sizeof(BF)));
   CHECK(cudaMalloc(&p.errors, sizeof(*p.errors)));
   if (o.mix != Mix::None) CHECK(cudaMalloc(&p.gathered, maxCount * o.gpus * sizeof(BF)));
-  if (!o.native && (o.supplySigma || o.allOutliers)) CHECK(cudaMalloc(&p.sigma, sizeof(*p.sigma)));
+  if (!o.native) CHECK(cudaMalloc(&p.sigma, sizeof(*p.sigma)));
   generate<<<256,256,0,p.stream>>>(p.send, maxCount * o.gpus, o.seed, rank, scale, o.allOutliers, p.sigma);
   CHECK(cudaGetLastError());
   CHECK(cudaStreamSynchronize(p.stream));
@@ -303,14 +360,10 @@ int runRank(const Options& o, int rank, SharedRun& shared) {
       CHECK(cudaMemcpy(&wrong, p.errors, sizeof(wrong), cudaMemcpyDeviceToHost));
     }
 
-    shared.results[rank] = {seconds, wrong};
-    shared.wait();
+    const RankResult total = shared.collect(rank, o.gpus, {seconds, wrong});
     if (rank == 0) {
-      wrong = 0;
-      for (int r = 0; r < o.gpus; ++r) {
-        seconds = std::max(seconds, shared.results[r].seconds);
-        wrong += shared.results[r].wrong;
-      }
+      seconds = total.seconds;
+      wrong = total.wrong;
       double alg = double(bytes) / seconds / 1e9;
       printf("%16zu %15zu %9.2f %11.3f %11.3f ", bytes, count, seconds * 1e6, alg, alg * (o.gpus - 1) / o.gpus);
       if (o.validate) printf("%llu\n", wrong);
@@ -332,6 +385,7 @@ int runRank(const Options& o, int rank, SharedRun& shared) {
   return passed ? 0 : 2;
 }
 
+#ifndef ZIPCCL_BENCH_MPI
 int runProcesses(const Options& o) {
   std::vector<pid_t> children;
   children.reserve(o.gpus);
@@ -360,7 +414,7 @@ int runProcesses(const Options& o) {
     if (child == 0) {
       if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent) _exit(1);
       try {
-        _exit(runRank(o, rank, *shared));
+        _exit(runRank(o, rank, rank, *shared));
       } catch (const std::exception& e) {
         fprintf(stderr, "rank %d: %s\n", rank, e.what());
         _exit(1);
@@ -404,13 +458,43 @@ int runProcesses(const Options& o) {
   munmap(mapping, bytes);
   return result;
 }
+#endif
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef ZIPCCL_BENCH_MPI
+  if (MPI_Init(&argc, &argv) != MPI_SUCCESS) return 1;
+  int rank = -1;
+  try {
+    CHECK_MPI(MPI_Comm_rank(MPI_COMM_WORLD, &rank));
+    int ranks;
+    CHECK_MPI(MPI_Comm_size(MPI_COMM_WORLD, &ranks));
+    if (argc == 2 && (std::strcmp(argv[1], "-h") == 0 || std::strcmp(argv[1], "--help") == 0)) {
+      if (rank == 0) usage();
+      return MPI_Finalize() == MPI_SUCCESS ? 0 : 1;
+    }
+    const Options options = parse(argc, argv, ranks);
+    if (options.gpus != ranks) throw std::invalid_argument("-g must match the MPI world size");
+    MPI_Comm local;
+    CHECK_MPI(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &local));
+    int localRank;
+    CHECK_MPI(MPI_Comm_rank(local, &localRank));
+    CHECK_MPI(MPI_Comm_free(&local));
+    MpiRun run;
+    const int result = runRank(options, rank, localRank, run);
+    CHECK_MPI(MPI_Finalize());
+    return result;
+  } catch (const std::exception& e) {
+    fprintf(stderr, "rank %d: %s\n", rank, e.what());
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    return 1;
+  }
+#else
   try {
     return runProcesses(parse(argc, argv));
   } catch (const std::exception& e) {
     fprintf(stderr, "error: %s\n", e.what());
     return 1;
   }
+#endif
 }

@@ -407,7 +407,7 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;
   info->read = useRead;
   // For CollNet, use write for scatter-reduce (conn 1), read for broadcast-gather (conn 0)
-  if (graph && connIndex == 1) info->read = 0;
+  if ((graph && connIndex == 1) || connIndex == NCCL_CONN_ZIPCCL) info->read = 0;
   const char* useReadStr = info->read ? "/read" : "";
 
   int sendSize = sizeof(struct ncclSendMem);
@@ -487,7 +487,8 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;
   info->read = useRead;
   // For CollNet, use write for scatter-reduce (conn 1), read for broadcast-gather (conn 0)
-  if (graph && connIndex == 1) info->read = 0;
+  if ((graph && connIndex == 1) || connIndex == NCCL_CONN_ZIPCCL) info->read = 0;
+  if (connIndex == NCCL_CONN_ZIPCCL && intermediateRank >= 0) recv->conn.flags |= ncclZipStageRecv;
 
   int recvSize = sizeof(struct ncclRecvMem);
   // For P2P Read the SIMPLE buffer is tagged on the end of the ncclSendMem structure
@@ -572,7 +573,6 @@ static ncclResult_t p2pSendConnect(struct ncclComm* comm, struct ncclConnect* co
     send->conn.buffs[NCCL_PROTO_SIMPLE] = resources->proxyInfo.ceDevBuff;
   } else {
     send->conn.tail = &remDevMem->tail;
-    if (send->connIndex == NCCL_CONN_ZIPCCL) send->conn.flags |= ncclZipFixedSlots;
     send->conn.head = &resources->sendDevMem->head;
     send->conn.ptrExchange = &resources->sendDevMem->ptrExchange;
     send->conn.redOpArgExchange = resources->sendDevMem->redOpArgExchange;

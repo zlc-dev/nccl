@@ -339,20 +339,19 @@ ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff, size_t recv
 }
 
 NCCL_API(ncclResult_t, ncclZipCCLReduceScatter, const void* sendbuff, void* recvbuff, size_t recvcount,
-         ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream);
-ncclResult_t ncclZipCCLReduceScatter(const void* sendbuff, void* recvbuff, size_t recvcount, ncclDataType_t datatype,
-                                     ncclRedOp_t op, ncclComm* comm, cudaStream_t stream) {
-  return ncclZipCCLReduceScatterWithSigma(sendbuff, recvbuff, recvcount, datatype, op, comm, stream, nullptr);
-}
-
-NCCL_API(ncclResult_t, ncclZipCCLReduceScatterWithSigma, const void* sendbuff, void* recvbuff, size_t recvcount,
          ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream, const float* sigma);
-ncclResult_t ncclZipCCLReduceScatterWithSigma(const void* sendbuff, void* recvbuff, size_t recvcount,
-                                             ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm,
-                                             cudaStream_t stream, const float* sigma) {
+ncclResult_t ncclZipCCLReduceScatter(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm,
+                                    cudaStream_t stream, const float* sigma) {
   if (datatype != ncclBfloat16 || op != ncclSum) return ncclInvalidArgument;
   int ranks;
   NCCLCHECK(ncclCommCount(comm, &ranks));
+  auto localDevice = [comm](const void* ptr) {
+    cudaPointerAttributes attr{};
+    return ptr && cudaPointerGetAttributes(&attr, ptr) == cudaSuccess &&
+           attr.type == cudaMemoryTypeDevice && attr.device == comm->cudaDev;
+  };
+  if (!localDevice(sigma) || (recvcount && !localDevice(sendbuff))) return ncclInvalidArgument;
   // Compare per-rank counts without multiplying a potentially large recvcount.
   constexpr size_t minInputElements = (64u << 20) / sizeof(uint16_t);
   const size_t minRecvCount = (minInputElements - 1) / ranks + 1;

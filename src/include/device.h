@@ -9,7 +9,6 @@
 #define NCCL_DEVICE_H_
 
 #include "nccl.h"
-#include "zipccl_stats.h"
 #include "nccl_device/core.h"
 #include "nccl_tuner.h"
 #include "bitops.h"
@@ -235,11 +234,17 @@ struct ncclNvls {
 
 #define NCCL_CONN_ZIPCCL 2
 constexpr int ncclZipSlicesPerChunk = 2;
+constexpr int ncclZipCtasPerChannel = 2;
+struct alignas(16) ncclZipChannelState {
+  unsigned arrivals;
+  unsigned outlierBytes[ncclZipSlicesPerChunk];
+};
 #define NCCL_MAX_CONNS 3
 constexpr int ncclZipMinSliceBytes = 512 << 10;
 constexpr int ncclZipRawSliceBytes = 1 << 20;
-constexpr int ncclZipWorkerWarps = 19;
+constexpr int ncclZipWorkerWarps = 16;
 constexpr int ncclZipTotalWarps = ncclZipWorkerWarps + 1;
+static_assert(ncclZipTotalWarps * WARP_SIZE >= NCCL_SIMPLE_EXTRA_GROUP_IF_NTHREADS_GE, "ZipCCL requires the Simple post warp");
 static_assert(ncclZipTotalWarps * WARP_SIZE <= NCCL_MAX_NTHREADS, "ZipCCL CTA exceeds thread limit");
 constexpr int ncclZipStepBytes = 640 << 10;
 
@@ -519,10 +524,9 @@ struct ncclKernelComm {
 struct alignas(16) ncclKernelCommAndChannels {
   struct ncclKernelComm comm;
   struct ncclDevChannel channels[MAXCHANNELS];
-  ncclZipStats zipStats;
-  uint8_t* zipOutlierSlots; // One workspace per channel and slice.
-  uint8_t* zipRecvFrames; // One staging slot per channel and slice when needed.
-  unsigned zipCompletedSlices[MAXCHANNELS];
+  ncclZipChannelState zipState[MAXCHANNELS];
+  uint8_t* zipRecvFrames; // One local frame per channel for non-local receive FIFOs.
+  unsigned zipCompletedCtas[MAXCHANNELS];
 };
 
 enum ncclDevWorkStorageType : uint8_t {

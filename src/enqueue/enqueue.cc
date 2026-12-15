@@ -942,7 +942,7 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       if (task->zipccl) {
         INFO(NCCL_TUNING, "ZipCCL CTA policy=%s, channels=%u, CTAs=%u, available channels=%d, native channels=%d",
              comm->zipMinChannels != 0 ? "ZipCCL" : "NCCL", unsigned(task->nChannels),
-             unsigned(task->nChannels) * ncclZipSlicesPerChunk, comm->zipMaxChannels, comm->nChannels);
+             unsigned(task->nChannels) * ncclZipCtasPerChannel, comm->zipMaxChannels, comm->nChannels);
       }
 
       if (task->isCollnet) {
@@ -1934,14 +1934,19 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   // A configured ZipCCL collective owns its plan. Launch after NCCL has
   // joined user streams so grouped calls and graph replays see current input.
   const auto* task = ncclIntruQueueHead(&plan->collTaskQueue);
-  if (task && task->zipccl) {
-    grid.y = ncclZipSlicesPerChunk;
+  const bool zip = task && task->zipccl;
+  if (zip) {
+    if (task->next || comm->cudaArch < 800) return ncclInvalidUsage;
+    grid.y = ncclZipCtasPerChannel;
     smem = std::max(smem, zipccl::device::RingDreScratchBytes(ncclZipWorkerWarps));
-  }
-  if (task && task->zipccl && !task->zipSigma) {
-    if (task->next) return ncclInternalError;
-    auto* workspace = &reinterpret_cast<ncclKernelCommAndChannels*>(comm->devComm)->zipStats;
-    CUDACHECK(cudaMemsetAsync(workspace, 0, sizeof(*workspace), launchStream));
+    int sms, active, cooperative;
+    CUDACHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, comm->cudaDev));
+    CUDACHECK(cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, comm->cudaDev));
+    CUDACHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, sym, block.x, smem));
+    if (!cooperative || grid.x * grid.y > unsigned(sms * active)) {
+      WARN("ZipCCL requires cooperative residency for %u CTAs (capacity %d)", grid.x * grid.y, sms * active);
+      return ncclInvalidUsage;
+    }
   }
   NCCLCHECK(ncclProfilerStartKernelLaunchEvent(plan, launchStream));
 
@@ -1957,11 +1962,15 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   if (CUDART_VERSION >= 11080 && driverVersion >= 11080) {
 #if CUDART_VERSION >= 11080
     int compCap = comm->compCap;
-    unsigned int clusterSize = (compCap >= 90) ? plan->cgaClusterSize : 0;
+    unsigned int clusterSize = (!zip && compCap >= 90) ? plan->cgaClusterSize : 0;
 
     CUlaunchConfig launchConfig = {0};
     CUlaunchAttribute launchAttrs[6] = {};
     int attrs = 0;
+    if (zip) {
+      launchAttrs[attrs].id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
+      launchAttrs[attrs++].value.cooperative = 1;
+    }
     /* Cooperative Group Array (CGA)
      * On sm90 and later we have an extra level of hierarchy where we
      * can group together several blocks within the Grid, called
@@ -2043,6 +2052,7 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
 #endif
   } else {
     // Standard kernel launch
+    if (zip) return ncclInvalidUsage;
     if (userKernelEvent) {
       WARN("CUDA launch-completion events require CUDA 12.3 or newer; recording the user event before launch");
       CUDACHECKGOTO(cudaEventRecord(plan->launchCompletionEvent, launchStream), ret, do_return);
@@ -2321,13 +2331,13 @@ static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl*
   if (info->zipccl) {
     if (info->algorithm != NCCL_ALGO_RING || info->protocol != NCCL_PROTO_SIMPLE) return ncclInvalidUsage;
     static_assert(REDUCESCATTER_CHUNKSTEPS == ncclZipSlicesPerChunk * REDUCESCATTER_SLICESTEPS,
-                  "ZipCCL launches one CTA per ReduceScatter slice");
+                  "ZipCCL must advance one Simple chunk per pair of slices");
     constexpr size_t elements = ncclZipRawSliceBytes / sizeof(uint16_t);
     static_assert(ncclZipStepBytes % zipccl::device::kRingFrameAlignment == 0 &&
                   sizeof(ncclSendMem) % zipccl::device::kRingFrameAlignment == 0 &&
                   sizeof(ncclRecvMem) % zipccl::device::kRingFrameAlignment == 0, "Unaligned ZipCCL FIFO");
     static_assert(sizeof(zipccl::device::RingFrameHeader) +
-                      zipccl::device::FrameLayout(elements, zipccl::device::kRingFrameAlignment).capacity <=
+                      zipccl::device::FrameLayout(elements).capacity <=
                       ncclZipStepBytes * REDUCESCATTER_SLICESTEPS, "ZipCCL frame exceeds FIFO slice capacity");
     chunkSize = ncclZipRawSliceBytes * (REDUCESCATTER_CHUNKSTEPS / REDUCESCATTER_SLICESTEPS);
   }

@@ -495,12 +495,12 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
     loadWorkBatchToShmem(tid, tn, args, batchIx);
     __syncthreads();
   }
-  if (gridDim.y == ncclZipSlicesPerChunk) {
-    // Both slices share one channel's accounting. Only the last CTA reports completion.
+  if (gridDim.y == ncclZipCtasPerChannel) {
+    // Both CTAs share one channel's accounting. Only the last CTA reports completion.
     __syncthreads();
     if (tid == 0) {
       auto* comm = reinterpret_cast<ncclKernelCommAndChannels*>(ncclShmem.args.comm);
-      auto* completed = &comm->zipCompletedSlices[ncclShmem.channelId];
+      auto* completed = &comm->zipCompletedCtas[ncclShmem.channelId];
       const unsigned aborted = ncclShmem.aborted ? 2 : 0;
       const unsigned previous = atomicOr(completed, 1 | aborted);
       if (previous != 0) {
