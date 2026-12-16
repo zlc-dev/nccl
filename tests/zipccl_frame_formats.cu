@@ -53,6 +53,8 @@ int main() {
   auto* comm = allocate<ncclKernelCommAndChannels>();
   auto* abortFlag = allocate<unsigned>();
   auto* staging = allocate<uint8_t>(capacity);
+  auto* outliers = allocate<uint8_t>(ncclZipFifoSlices * ncclZipOutlierBytes);
+  check(cudaMemcpy(&comm->zipSendOutliers, &outliers, sizeof(outliers), cudaMemcpyHostToDevice));
   check(cudaMemcpy(&comm->comm.abortFlag, &abortFlag, sizeof(abortFlag), cudaMemcpyHostToDevice));
   check(cudaMemcpy(&comm->zipRecvFrames, &staging, sizeof(staging), cudaMemcpyHostToDevice));
   auto* peer = allocate<ncclDevChannelPeer>();
@@ -125,7 +127,7 @@ int main() {
     }
   }
   check(cudaFreeHost(host));
-  for (void* p : std::vector<void*>{comm, abortFlag, staging, peer, peers, progress, input, output, sigma, local})
+  for (void* p : std::vector<void*>{comm, abortFlag, staging, outliers, peer, peers, progress, input, output, sigma, local})
     check(cudaFree(p));
   puts("PASS: paired CTAs, two Simple slices, local/staged FIFO wraparound, BF16 Encode/DRE/Copy");
 }

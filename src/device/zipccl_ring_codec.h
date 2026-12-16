@@ -35,9 +35,11 @@ struct ZipCclRingProcess {
     uint8_t* staged = decode && prims->zipStageRecv() ? comm->zipRecvFrames + channel * capacity : nullptr;
     const auto* local = static_cast<const uint16_t*>(work->sendbuff) + inpIx + begin;
     auto* dense = encode ? nullptr : static_cast<uint16_t*>(work->recvbuff) + outIx + begin;
+    auto* outliers = encode ? comm->zipSendOutliers + channel * ncclZipFifoSlices * ncclZipOutlierBytes : nullptr;
     int bytes = ncclZipRing::run<Op>(*prims, tid, local, n, work->zipSigma,
         decode ? static_cast<const RingFrameHeader*>(srcs[0]) : nullptr,
-        encode ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(), staged, capacity);
+        encode ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(),
+        outliers, staged, capacity);
     if (encode && tid == 0 && blockIdx.y == 0) sizes[0] = bytes / sizeof(uint16_t);
   }
 };

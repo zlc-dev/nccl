@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda/atomic>
+#include <type_traits>
 #include "zipccl_segment.h"
 
 namespace ncclZipRing {
@@ -8,8 +9,7 @@ static_assert(ncclZipCtasPerChannel == 2, "one publisher and one follower per ch
 constexpr unsigned stepsPerSlice = NCCL_STEPS / ncclZipFifoSlices;
 constexpr unsigned maxSegments = FrameLayout(ncclZipRawSliceBytes / sizeof(uint16_t)).segments;
 static_assert(maxSegments <= ncclZipWorkerWarps * kIndicesPerWarp, "index scratch too small");
-static_assert(maxSegments < (1u << (32 - kTicketShift)) && maxSegments * kDreValuesPerWarp <= kOffsetMask,
-              "packed segment reservation overflow");
+static_assert(maxSegments * kDreValuesPerWarp < (1u << 21), "segment index offset overflow");
 
 __device__ __forceinline__ unsigned* indexScratch() {
   auto* scratch = static_cast<unsigned char*>(ncclScratchForWarp(0));
@@ -61,13 +61,16 @@ __device__ inline unsigned window(float sigma) {
 
 template<SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
 __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, const uint16_t* local,
-                                      unsigned n, unsigned base, unsigned next, unsigned* counter) {
+                                      unsigned n, unsigned base, unsigned next, ncclZipSliceCounters* counter,
+                                      uint8_t* outliers) {
   const auto layout = FrameLayout(n);
   EncodedInput src{};
   EncodedOutput dst{};
   if constexpr (Op != SegmentOp::Encode) src = MakeInput(input, layout);
-  if constexpr (Op != SegmentOp::Copy) dst = MakeOutput(output, layout);
-  else dst.code_mantissa = output;
+  if constexpr (Op != SegmentOp::Copy) {
+    dst = MakeOutput(output, layout);
+    dst.outliers = outliers;
+  } else dst.code_mantissa = output;
 
   // All worker warps share one scratch arena, with indices after the segment tiles.
   auto* scratch = static_cast<unsigned char*>(ncclScratchForWarp(0));
@@ -88,34 +91,47 @@ __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, co
       (Op != SegmentOp::Copy || !(reinterpret_cast<uintptr_t>(output) & 15));
   const unsigned full = aligned ? n / kDreValuesPerWarp : 0;
   unsigned seg = first, r = 0;
-  // The first stride is reserved for the initial warps. Copy returns seg for
-  // static striding; Encode/DRE return the ticket from the outlier reservation.
-  for (; seg < full; ++r) {
+  // Reserve the first stride statically. Delay the ticket broadcast until the
+  // current segment is finished so the atomic can overlap its computation.
+  auto process = [&](auto isFull) {
+    unsigned ticket = seg;
+    if constexpr (Op != SegmentOp::Copy) {
+      ticket = lane == 0 ? atomicAdd(&counter->nextSegment, 1u) : 0;
+    }
     const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[Op == SegmentOp::Copy ? r : seg];
-    seg = stride + ProcessSegment<true, Op, InputWindow, OutputWindow>(
-        src, base, local, n, next, dst, seg, entry, buf, counter);
-  }
-  for (; seg < segments; ++r) {
-    const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[Op == SegmentOp::Copy ? r : seg];
-    seg = stride + ProcessSegment<false, Op, InputWindow, OutputWindow>(
-        src, base, local, n, next, dst, seg, entry, buf, counter);
-  }
+    ProcessSegment<decltype(isFull)::value, Op, InputWindow, OutputWindow>(
+        src, base, local, n, next, dst, seg, entry, buf, &counter->outlierBytes);
+    if constexpr (Op != SegmentOp::Copy) ticket = __shfl_sync(0xffffffffu, ticket, 0);
+    seg = stride + ticket;
+  };
+  for (; seg < full; ++r) process(std::true_type{});
+  for (; seg < segments; ++r) process(std::false_type{});
 }
 
 template<SegmentOp Op, WindowParity InputWindow>
 __device__ __forceinline__ void dispatch(const uint8_t* input, uint8_t* output, const uint16_t* local,
-                                         unsigned n, unsigned base, unsigned next, unsigned* counter) {
+                                         unsigned n, unsigned base, unsigned next, ncclZipSliceCounters* counter,
+                                         uint8_t* outliers) {
   if constexpr (Op != SegmentOp::Copy) {
-    if (next >= 128) return transform<Op, InputWindow, WindowRange::High>(input, output, local, n, base, next, counter);
-    if (next > 121) return transform<Op, InputWindow, WindowRange::Cross>(input, output, local, n, base, next, counter);
+    if (next >= 128) return transform<Op, InputWindow, WindowRange::High>(input, output, local, n, base, next, counter, outliers);
+    if (next > 121) return transform<Op, InputWindow, WindowRange::Cross>(input, output, local, n, base, next, counter, outliers);
   }
-  transform<Op, InputWindow, WindowRange::Low>(input, output, local, n, base, next, counter);
+  transform<Op, InputWindow, WindowRange::Low>(input, output, local, n, base, next, counter, outliers);
+}
+
+__device__ __forceinline__ void copyOutliers(int tid, uint8_t* dst, const uint8_t* src, unsigned bytes) {
+  constexpr unsigned workers = ncclZipWorkerWarps * 32;
+  for (unsigned i = tid; i < bytes / 16; i += workers)
+    reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+  // Segment reservations are multiples of four bytes, including the last one.
+  unsigned tail = (bytes / 16) * 4 + tid;
+  if (tail < bytes / 4) reinterpret_cast<unsigned*>(dst)[tail] = reinterpret_cast<const unsigned*>(src)[tail];
 }
 
 template<SegmentOp Op, class P>
 __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float* suppliedSigma,
                    const RingFrameHeader* src, RingFrameHeader* dst, uint16_t* dense,
-                   ncclZipChannelState& state, uint64_t step, uint8_t* staging, unsigned capacity) {
+                   ncclZipChannelState& state, uint64_t step, uint8_t* outliers, uint8_t* staging, unsigned capacity) {
   constexpr bool decode = Op != SegmentOp::Encode, encode = Op != SegmentOp::Copy;
   const bool leader = blockIdx.y == 0 && tid == 0;
   if (decode && staging) {
@@ -132,7 +148,9 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
   if (ncclShmem.aborted) return 0;
   const auto* input = decode ? reinterpret_cast<const uint8_t*>(src + 1) : nullptr;
   auto* output = encode ? reinterpret_cast<uint8_t*>(dst + 1) : reinterpret_cast<uint8_t*>(dense);
-  auto* counter = &state.reservations[(step % NCCL_STEPS) / stepsPerSlice];
+  const unsigned slot = (step % NCCL_STEPS) / stepsPerSlice;
+  auto* counter = &state.reservations[slot];
+  if constexpr (encode) outliers += slot * ncclZipOutlierBytes;
   if constexpr (Op == SegmentOp::Dre) {
     const auto layout = FrameLayout(n);
     if (tid < layout.segments) indexScratch()[tid] = MakeInput(input, layout).segment_indices[tid];
@@ -154,15 +172,25 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
     next = __shfl_sync(0xffffffffu, next, 0);
   }
   if constexpr (Op == SegmentOp::Dre) p.syncCodecWorkers();
-  if (base & 1) dispatch<Op, WindowParity::Odd>(input, output, local, n, base, next, counter);
-  else dispatch<Op, WindowParity::Even>(input, output, local, n, base, next, counter);
+  if (base & 1) dispatch<Op, WindowParity::Odd>(input, output, local, n, base, next, counter, outliers);
+  else dispatch<Op, WindowParity::Even>(input, output, local, n, base, next, counter, outliers);
   if (decode && staging) stageJoin<false>(p, tid, state);
   else finishSlice(p, tid, encode ? state.sendDone : state.recvDone, step);
-  if (leader && encode && !ncclShmem.aborted) {
-    unsigned bytes = sizeof(RingFrameHeader) + FrameLayout(n).outliers + (*counter & kOffsetMask);
+  if constexpr (encode) {
+    // Only CTA 0 waits for the final allocation count. CTA 1 can immediately
+    // work on the next FIFO slot. Simple's post barrier covers the copy.
+    if (blockIdx.y != 0) return 0;
+    __shared__ unsigned used;
+    if (tid == 0) used = counter->outlierBytes;
+    p.syncCodecWorkers();
+    if (ncclShmem.aborted) return 0;
+    const unsigned offset = FrameLayout(n).outliers;
+    copyOutliers(tid, output + offset, outliers, used);
+    if (tid != 0) return 0;
+    unsigned bytes = sizeof(RingFrameHeader) + offset + used;
     *dst = {n, contributors, uint16_t(next), 0, sigma, bytes};
     // Reset before posting; neither CTA can reuse this FIFO slot until credit returns.
-    *counter = 0;
+    *counter = {};
     return bytes;
   }
   return 0;

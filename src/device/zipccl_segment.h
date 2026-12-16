@@ -189,22 +189,13 @@ __device__ __forceinline__ unsigned Split821Word(EncodedInput src, unsigned base
     return 0;
 }
 
-// One reservation allocates the current literals and claims the next segment.
-constexpr unsigned kTicketShift = 21;
-constexpr unsigned kOffsetMask = (1u << kTicketShift) - 1;
 __device__ __forceinline__ unsigned ReserveSegment(unsigned* counter, unsigned bytes) {
-    return threadIdx.x % 32 == 31 ? atomicAdd(counter, (1u << kTicketShift) + bytes) : 0;
+    return threadIdx.x % 32 == 31 ? atomicAdd(counter, bytes) : 0;
 }
 
-struct SegmentReservation {
-    uint8_t* slot;
-    unsigned ticket;
-};
-
-__device__ __forceinline__ SegmentReservation FinishSegment(EncodedOutput dst, unsigned seg, unsigned bytes, unsigned prior) {
-    if (threadIdx.x % 32 == 31) dst.segment_indices[seg] = ((prior & kOffsetMask) << 11) | bytes;
-    const unsigned packed = __shfl_sync(0xffffffffu, prior, 31);
-    return {dst.outliers + (packed & kOffsetMask), packed >> kTicketShift};
+__device__ __forceinline__ uint8_t* FinishSegment(EncodedOutput dst, unsigned seg, unsigned bytes, unsigned prior) {
+    if (threadIdx.x % 32 == 31) dst.segment_indices[seg] = (prior << 11) | bytes;
+    return dst.outliers + __shfl_sync(0xffffffffu, prior, 31);
 }
 
 // Exchange B[i] with A[i+4] so each group of eight lanes stores 128 contiguous
@@ -222,7 +213,7 @@ __device__ __forceinline__ void StoreMantissa(uint8_t* dst, unsigned word, uint4
 }
 
 template<bool Full, SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
-__device__ __forceinline__ unsigned ProcessSegment(EncodedInput src, unsigned base, const uint16_t* b,
+__device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, const uint16_t* b,
         unsigned n, unsigned next, EncodedOutput dst, unsigned seg, unsigned entry,
         unsigned char* shared, unsigned* state) {
     const unsigned lane = threadIdx.x % 32;
@@ -235,13 +226,12 @@ __device__ __forceinline__ unsigned ProcessSegment(EncodedInput src, unsigned ba
         if constexpr (Op != SegmentOp::Copy) {
             const unsigned bytes = SegmentStorageBytes(written);
             const unsigned prior = ReserveSegment(state, bytes);
-            const auto reservation = FinishSegment(dst, seg, bytes, prior);
+            auto* slot = FinishSegment(dst, seg, bytes, prior);
             __syncwarp();
-            for (unsigned i = lane; i < written; i += 32) reservation.slot[i] = shared[i];
+            for (unsigned i = lane; i < written; i += 32) slot[i] = shared[i];
             __syncwarp();
-            return reservation.ticket;
         }
-        return seg;
+        return;
     }
     constexpr unsigned msb = 0x80808080u, ones = 0x01010101u;
     const unsigned word = seg * 32 + lane;
@@ -354,7 +344,7 @@ __device__ __forceinline__ unsigned ProcessSegment(EncodedInput src, unsigned ba
 #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = sums[i];
         __syncwarp();
-        return seg;
+        return;
     }
     // Release fixed-stream results before reserving variable-length outlier storage.
     StoreMantissa(dst.code_mantissa, word, out_low[0], out_low[1]);
@@ -364,13 +354,12 @@ __device__ __forceinline__ unsigned ProcessSegment(EncodedInput src, unsigned ba
     const unsigned reserved = SegmentStorageBytes(__reduce_add_sync(0xffffffffu, size));
     const unsigned prior = ReserveSegment(state, reserved);
     unsigned pos = WarpExclusivePrefix(size);
-    const auto reservation = FinishSegment(dst, seg, reserved, prior);
+    auto* slot = FinishSegment(dst, seg, reserved, prior);
     while (exceptions) {
-        reservation.slot[pos++] = scratch_bytes[ZipCCLScratchByte(exceptions)];
+        slot[pos++] = scratch_bytes[ZipCCLScratchByte(exceptions)];
         exceptions &= exceptions - 1;
     }
     __syncwarp();
-    return reservation.ticket;
 }
 
 } // namespace device
