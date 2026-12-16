@@ -384,7 +384,11 @@ public:
           }
 #endif
           void** ptrs = isSendNotRecv ? ncclShmem.groups[group].dsts : ncclShmem.groups[group].srcs;
-          if ((flags & ConnFifoEnabled) && connFifo[step % NCCL_STEPS].mode == NCCL_MODE_OFFSET) {
+          bool participate = true;
+          if constexpr (Zip && Send && !Recv) participate = fn.joinSend(step);
+          if (!participate) {
+            ptrs[index] = nullptr;
+          } else if ((flags & ConnFifoEnabled) && connFifo[step % NCCL_STEPS].mode == NCCL_MODE_OFFSET) {
             ssize_t offset = loadSsize(&connFifo[step % NCCL_STEPS].offset);
             ptrs[index] = connEltsFifo + offset / sizeof(T);
           } else if (Direct && fn.work->regUsed) {
@@ -434,10 +438,13 @@ public:
         fn.template operator()<SlicePerChunk, 0, Recv * MaxRecv, 0, Send * MaxSend, MultimemSrcs, MultimemDsts>(
           tid, nworkers, slice, stepSize * StepPerSlice, nrecv, ncclShmem.groups[group].srcs, nsend,
           ncclShmem.groups[group].dsts, ncclShmem.groups[group].dstSizes, sendDirectFlag, recvDirectFlag);
+        // A late helper skipped the codec's worker barrier. Finish reading
+        // the null destination before WaitSend sets up the next slice.
+        if constexpr (Zip && Send && !Recv) if (!nsend) subBarrier();
       }
       if constexpr (Zip) {
-        if (blockIdx.y != 0) {
-          if (flags & (Recv * RoleWaitRecv | Send * RoleWaitSend)) step += StepPerSlice;
+        if (!fn.publishes()) {
+          if (flags & (Recv * RoleWaitRecv | Send * (RoleWaitSend | RolePostSend))) step += StepPerSlice;
           continue;
         }
       }
@@ -464,7 +471,20 @@ public:
         if (recordPost) trace->postBegin = zipStageTime();
 #endif
         if constexpr (Zip) {
+          // CTA 1 may finish the next first send before CTA 0 posts the
+          // preceding chunk's last send. Keep tail monotone across publishers.
+          if constexpr (Send && !Recv) {
+            if (fn.independentSend() && slice == 0) {
+              int spins = 0;
+              while (ld_acquire_sys_global(&fn.channelState().sendPosted) < step - StepPerSlice)
+                if (checkAbort(flags, Aborted, spins)) break;
+            }
+          }
           if (!ncclShmem.aborted) st_release_sys_global(connStepPtr, step);
+          if constexpr (Send) {
+            if ((flags & RolePostSend) && slice == SlicePerChunk - 1 && !ncclShmem.aborted)
+              st_release_sys_global(&fn.channelState().sendPosted, step);
+          }
         } else {
           if (Send && (!Recv || (flags & RolePostSend)) && (dstSize != 0 || (flags & ConnFifoEnabled))) {
             fence_acq_rel_sys();
@@ -474,6 +494,11 @@ public:
 #ifdef ZIPCCL_STAGE_TIMING
         if (recordPost) trace->postEnd = zipStageTime();
 #endif
+      }
+      // CTA 1 must post its final tail before signaling completion of a
+      // subsequent paired slice, which hands publication back to CTA 0.
+      if constexpr (Zip && Send && !Recv) {
+        if (fn.independentSend() && slice == SlicePerChunk - 1) barrier();
       }
     }
   }
@@ -734,11 +759,11 @@ public:
       else if (tid < nrecv + nsend) {
         flags |= RoleWaitSend;
         index = tid - nrecv;
-      } else if (zip && blockIdx.y != 0) {
-        // CTA 1 follows the same FIFO credits, but never owns a Post role.
       } else if (nthreads - nsend <= tid) {
         flags |= RolePostSend;
         index = tid - (nthreads - nsend);
+      } else if (zip && blockIdx.y != 0) {
+        // CTA 1 posts overlapping first sends, but never posts receives.
       } else if (nthreads - nrecv - nsend <= tid) {
         flags |= RolePostRecv;
         index = tid - (nthreads - nrecv - nsend);
@@ -869,7 +894,7 @@ public:
       return;
     }
     // Save steps for the next operation
-    if (flags & (RolePostSend | RolePostRecv)) {
+    if ((flags & (RolePostSend | RolePostRecv)) && (!zip || blockIdx.y == 0)) {
       conn->step = step;
     }
     if ((flags & NetRegMode) && (flags & RoleWaitSend)) {

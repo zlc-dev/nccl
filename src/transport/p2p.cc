@@ -332,6 +332,7 @@ ncclResult_t ncclP2pImportShareableBuffer(struct ncclComm* comm, int peer, size_
 // Setting this to non zero causes P2P to use Reads rather than Writes
 NCCL_PARAM(P2pReadEnable, "P2P_READ_ENABLE", -2);
 NCCL_PARAM(P2pDirectDisable, "P2P_DIRECT_DISABLE", 0);
+NCCL_PARAM(ZipCclNvlinkRaw, "ZIPCCL_NVLINK_RAW", 1);
 
 #define P2P_SAME_PID(MYINFO, PEERINFO) \
   ((MYINFO->hostHash == PEERINFO->hostHash) && (MYINFO->pidHash == PEERINFO->pidHash))
@@ -405,7 +406,7 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   static_assert(sizeof(struct p2pConnectInfo) <= sizeof(struct ncclConnect), "p2p Connect Info is too big");
   struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;
   info->zipRaw = connIndex == NCCL_CONN_ZIPCCL && intermediateRank == -1 && !useMemcpy &&
-                 ncclTopoDirectNVLink(comm->topo, myInfo->rank, peerInfo->rank);
+                 ncclParamZipCclNvlinkRaw() && ncclTopoDirectNVLink(comm->topo, myInfo->rank, peerInfo->rank);
   if (info->zipRaw) {
     send->conn.flags |= NCCL_ZIP_RAW;
     INFO(NCCL_TUNING, "ZipCCL channel %02d : %d -> %d NVLink raw BF16", channelId, myInfo->rank, peerInfo->rank);

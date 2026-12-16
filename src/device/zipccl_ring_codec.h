@@ -12,6 +12,21 @@ struct ZipCclRingProcess {
   bool overlap;
   bool rawRecv, rawSend;
 
+  __device__ ncclZipChannelState& channelState() const {
+    auto* comm = reinterpret_cast<ncclKernelCommAndChannels*>(ncclShmem.args.comm);
+    return comm->zipState[ncclShmem.channelId];
+  }
+
+  __device__ bool independentSend() const {
+    return Op == zipccl::device::SegmentOp::Encode && overlap;
+  }
+
+  __device__ bool publishes() const { return blockIdx.y == unsigned(independentSend()); }
+
+  __device__ bool joinSend(uint64_t step) const {
+    return !independentSend() || blockIdx.y != 0 || ncclZipRing::tryAssist(channelState(), step);
+  }
+
   __device__ static uint64_t& fifoStep() {
     __shared__ uint64_t step;
     return step;
@@ -40,7 +55,7 @@ struct ZipCclRingProcess {
         recv ? static_cast<const RingFrameHeader*>(srcs[0]) : nullptr,
         send ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(),
         outliers, overlap, rawRecv, rawSend);
-    if (send && tid == 0 && blockIdx.y == 0) sizes[0] = bytes / sizeof(uint16_t);
+    if (send && tid == 0 && publishes()) sizes[0] = bytes / sizeof(uint16_t);
   }
 };
 

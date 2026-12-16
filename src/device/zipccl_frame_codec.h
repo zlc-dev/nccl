@@ -4,8 +4,9 @@
 
 namespace ncclZipRing {
 using namespace zipccl::device;
-static_assert(ncclZipCtasPerChannel == 2, "one publisher and one follower per channel");
+static_assert(ncclZipCtasPerChannel == 2, "one pair of CTAs per channel");
 constexpr unsigned stepsPerSlice = NCCL_STEPS / ncclZipFifoSlices;
+static_assert(stepsPerSlice >= 2, "need distinct joining and completed steps");
 constexpr unsigned maxSegments = FrameLayout(ncclZipRawSliceBytes / sizeof(uint16_t)).segments;
 static_assert(maxSegments <= ncclZipWorkerWarps * kIndicesPerWarp, "index scratch too small");
 static_assert(maxSegments * kDreValuesPerWarp < (1u << 21), "segment index offset overflow");
@@ -17,13 +18,46 @@ __device__ __forceinline__ unsigned* indexScratch() {
   return reinterpret_cast<unsigned*>(scratch + ncclZipWorkerWarps * kSegmentScratchBytes);
 }
 
-// A later release from CTA 1 also covers its earlier slices. FIFO credits bound
-// how far ahead it can run. Only CTA 0 needs to wait before posting head/tail.
+// After acquiring credit, CTA 0 can join a first send until CTA 1 closes it.
+// A slot holds a previous step, step+1 (helper active), or the completed step.
+// Never reset the tag: a late helper must skip even a recycled FIFO slot.
+using StepRef = cuda::atomic_ref<uint64_t, cuda::thread_scope_system>;
+
+__device__ __forceinline__ StepRef assistTag(ncclZipChannelState& state, uint64_t step) {
+  return StepRef(state.sendAssist[(step % NCCL_STEPS) / stepsPerSlice]);
+}
+
+__device__ __forceinline__ bool tryAssist(ncclZipChannelState& state, uint64_t step) {
+  auto tag = assistTag(state, step);
+  uint64_t old = tag.load(cuda::memory_order_relaxed);
+  return old <= step && tag.compare_exchange_strong(old, step + 1, cuda::memory_order_relaxed);
+}
+
+template<class P>
+__device__ inline void finishFirstSend(P& p, int tid, ncclZipChannelState& state, uint64_t step) {
+  p.syncCodecWorkers();
+  if (tid != 0) return;
+  auto tag = assistTag(state, step);
+  const uint64_t target = step + stepsPerSlice;
+  if (blockIdx.y == 0) {
+    tag.store(target, cuda::memory_order_release);
+    return;
+  }
+  uint64_t old = tag.load(cuda::memory_order_acquire);
+  if (old <= step && tag.compare_exchange_strong(old, target, cuda::memory_order_acquire)) return;
+  int abort = 0, spins = 0;
+  while (old < target) {
+    if (checkAbort(abort, 1, spins)) break;
+    old = tag.load(cuda::memory_order_acquire);
+  }
+}
+
+// Ordinary paired slices: a later release from CTA 1 covers its earlier slices.
 template<class P>
 __device__ inline void finishSlice(P& p, int tid, uint64_t& completed, uint64_t step) {
   p.syncCodecWorkers();
   if (tid != 0) return;
-  cuda::atomic_ref<uint64_t, cuda::thread_scope_system> done(completed);
+  StepRef done(completed);
   const uint64_t target = step + stepsPerSlice;
   if (blockIdx.y != 0) {
     done.store(target, cuda::memory_order_release);
@@ -51,7 +85,7 @@ __device__ __forceinline__ void forSegments(unsigned n, ncclZipSliceCounters* co
   unsigned seg = overlap ? warp : warp * ncclZipCtasPerChannel + blockIdx.y;
   if constexpr (Send) {
     // While CTA 0 finishes the previous DRC, CTA 1 owns the first stride.
-    // CTA 0 joins the queue even if CTA 1 has already exhausted this slice.
+    // CTA 0 has no reserved segments and can only take unclaimed tickets.
     if (overlap && blockIdx.y == 0) {
       unsigned ticket = lane == 0 ? atomicAdd(&counter->nextSegment, 1u) : 0;
       seg = stride + __shfl_sync(0xffffffffu, ticket, 0);
@@ -162,7 +196,9 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
                    const RingFrameHeader* src, RingFrameHeader* dst, uint16_t* dense,
                    ncclZipChannelState& state, uint64_t step, uint8_t* outliers, bool overlap, bool rawRecv, bool rawSend) {
   constexpr bool recv = Op != SegmentOp::Encode, send = Op != SegmentOp::Copy;
-  const bool leader = blockIdx.y == 0 && tid == 0;
+  const bool firstSend = !recv && overlap;
+  const bool publisher = blockIdx.y == unsigned(firstSend);
+  const bool leader = publisher && tid == 0;
   if (ncclShmem.aborted) return 0;
   const bool decode = recv && !rawRecv;
   const bool encode = send && !rawSend;
@@ -206,11 +242,11 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
   }
   // A solo DRC needs only the normal Simple barrier before posting head.
   if (!send && overlap) return 0;
-  finishSlice(p, tid, send ? state.sendDone : state.recvDone, step);
+  if (firstSend) finishFirstSend(p, tid, state, step);
+  else finishSlice(p, tid, send ? state.sendDone : state.recvDone, step);
   if constexpr (send) {
-    // Only CTA 0 waits for the final allocation count. CTA 1 can immediately
-    // work on the next FIFO slot. Simple's post barrier covers the copy.
-    if (blockIdx.y != 0) return 0;
+    // The publishing CTA owns the final count, outlier copy and frame header.
+    if (!publisher) return 0;
     if (rawSend) {
       if (tid != 0) return 0;
       const unsigned bytes = sizeof(RingFrameHeader) + n * sizeof(uint16_t);

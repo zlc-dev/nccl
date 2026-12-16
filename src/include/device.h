@@ -243,6 +243,8 @@ struct ncclZipSliceCounters {
 };
 struct alignas(16) ncclZipChannelState {
   uint64_t sendDone, recvDone;
+  uint64_t sendPosted;
+  uint64_t sendAssist[ncclZipFifoSlices];
   ncclZipSliceCounters reservations[ncclZipFifoSlices];
 };
 #define NCCL_MAX_CONNS 3
