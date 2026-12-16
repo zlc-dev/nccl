@@ -12,7 +12,7 @@ constexpr int scratch = RingDreScratchBytes(ncclZipWorkerWarps);
 
 // Loop back the production Simple FIFO on one device, including credit wraparound.
 __global__ void loopback(ncclKernelCommAndChannels* comm, ncclDevChannelPeer** peers,
-                         ncclDevWorkColl work, int n, bool secondRaw) {
+                         ncclDevWorkColl work, int n) {
   if (threadIdx.x == 0) {
     ncclShmem.args.comm = &comm->comm;
     ncclShmem.channelId = 0;
@@ -27,13 +27,13 @@ __global__ void loopback(ncclKernelCommAndChannels* comm, ncclDevChannelPeer** p
   using Codec = ReduceScatterRingCodec<__nv_bfloat16, FuncSum<__nv_bfloat16>, Proto>;
   Primitives<__nv_bfloat16, FuncSum<__nv_bfloat16>, FanSymmetric<1>, 0, Proto, 0> p(
       threadIdx.x, blockDim.x, &peer, &peer, nullptr, nullptr, 0, 0, NCCL_CONN_ZIPCCL, NCCL_CONN_ZIPCCL);
+  // Model the middle rank's links. The loopback also plays both neighbors.
+  const Codec middle{p.zipRawRecv(), p.zipRawSend()};
+  const Codec neighbors{middle.rawSend, middle.rawRecv};
   for (int i = 0; i < 3; ++i) {
-    Codec::encodeSend(p, &work, 0, n, i != 0);
-    // A loopback has just one send connection. Override its second hop to
-    // exercise a change of format as well as the normal same-format path.
-    if (secondRaw == p.zipRawSend()) Codec::decodeReduceEncodeSend(p, &work, n, n);
-    else p.process<1, 1, true>(ZipCclRingProcess<decltype(p), SegmentOp::Dre>{&p, &work, n, 0, n, false, secondRaw});
-    Codec::decodeReduceCopy(p, &work, 2*n, i*n, n, true, i != 2);
+    neighbors.encodeSend(p, &work, 0, n, i != 0);
+    middle.decodeReduceEncodeSend(p, &work, n, n);
+    neighbors.decodeReduceCopy(p, &work, 2*n, i*n, n, true, i != 2);
   }
 }
 
@@ -81,7 +81,8 @@ int main() {
   for (bool hostFifo : {false, true}) for (bool firstRaw : {false, true}) for (bool secondRaw : {false, true}) {
     send.buffs[NCCL_PROTO_SIMPLE] = hostFifo ? host : local;
     recv = send;
-    send.flags = firstRaw ? NCCL_ZIP_RAW_SEND : 0;
+    recv.flags = firstRaw ? NCCL_ZIP_RAW : 0;
+    send.flags = secondRaw ? NCCL_ZIP_RAW : 0;
     check(cudaMemcpy(peer, &links, sizeof(links), cudaMemcpyHostToDevice));
     for (int n : {8, 16, 24, 32, 88, 96, 104, 120, 2040, 2048, 2056, 4096, 8192+24, chunk-8, chunk}) {
       work.sendbuff = input;
@@ -96,7 +97,7 @@ int main() {
         check(cudaMemcpy(work.sendbuff, x.data(), 6*n, cudaMemcpyHostToDevice));
         check(cudaMemset(result - 1, 0xa5, (3*n + 2) * sizeof(uint16_t)));
         check(cudaMemcpy(sigma, &s, sizeof(s), cudaMemcpyHostToDevice));
-        void* args[] = {&comm, &peers, &work, &n, &secondRaw};
+        void* args[] = {&comm, &peers, &work, &n};
         check(cudaLaunchCooperativeKernel((void*)loopback, dim3(1, ncclZipCtasPerChannel),
                                           ncclZipTotalWarps * 32, args, scratch));
         check(cudaDeviceSynchronize());

@@ -33,6 +33,8 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   Primitives<T, RedOp, FanSymmetric<1>, 0, Proto, 0> prims(tid, nthreads, &ring->prev, &ring->next, work->sendbuff,
                                                            work->recvbuff, work->redOpArg, 0, connIndex, connIndex);
   using Codec = ReduceScatterRingCodec<T, RedOp, Proto>;
+  Codec codec{};
+  if constexpr (Zip) codec = {prims.zipRawRecv(), prims.zipRawSend()};
 #ifdef ZIPCCL_STAGE_TIMING
   bool measure = Zip && tid == 0 && blockIdx.y == 0;
   unsigned long long encodeNs = 0, dreNs = 0, drcNs = 0;
@@ -50,7 +52,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 #ifdef ZIPCCL_STAGE_TIMING
     unsigned long long start = measure ? zipStageTime() : 0;
 #endif
-    if constexpr (Zip) Codec::encodeSend(prims, work, offset, nelem, elemOffset != 0);
+    if constexpr (Zip) codec.encodeSend(prims, work, offset, nelem, elemOffset != 0);
     else prims.send(offset, nelem);
 #ifdef ZIPCCL_STAGE_TIMING
     unsigned long long encoded = measure ? zipStageTime() : 0;
@@ -60,7 +62,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     for (int j = 2; j < nranks; ++j) {
       rankDest = ringRanks[nranks - j];
       offset = dataOffset + rankDest * count;
-      if constexpr (Zip) Codec::decodeReduceEncodeSend(prims, work, offset, nelem);
+      if constexpr (Zip) codec.decodeReduceEncodeSend(prims, work, offset, nelem);
       else prims.recvReduceSend(offset, nelem);
     }
 
@@ -70,8 +72,8 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 #endif
     rankDest = ringRanks[0];
     offset = dataOffset + rankDest * count;
-    if constexpr (Zip) Codec::decodeReduceCopy(prims, work, offset, dataOffset, nelem, /*postOp=*/true,
-                                              elemOffset + nelem < channelCount);
+    if constexpr (Zip) codec.decodeReduceCopy(prims, work, offset, dataOffset, nelem, /*postOp=*/true,
+                                             elemOffset + nelem < channelCount);
     else prims.recvReduceCopy(offset, dataOffset, nelem, true);
 #ifdef ZIPCCL_STAGE_TIMING
     if (measure) {

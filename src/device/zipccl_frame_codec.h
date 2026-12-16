@@ -160,11 +160,11 @@ __device__ __forceinline__ void rawTransfer(const uint8_t* input, const uint16_t
 template<SegmentOp Op, class P>
 __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float* suppliedSigma,
                    const RingFrameHeader* src, RingFrameHeader* dst, uint16_t* dense,
-                   ncclZipChannelState& state, uint64_t step, uint8_t* outliers, bool overlap, bool rawSend) {
+                   ncclZipChannelState& state, uint64_t step, uint8_t* outliers, bool overlap, bool rawRecv, bool rawSend) {
   constexpr bool recv = Op != SegmentOp::Encode, send = Op != SegmentOp::Copy;
   const bool leader = blockIdx.y == 0 && tid == 0;
   if (ncclShmem.aborted) return 0;
-  const bool decode = recv && !src->raw;
+  const bool decode = recv && !rawRecv;
   const bool encode = send && !rawSend;
   const auto* input = recv ? reinterpret_cast<const uint8_t*>(src + 1) : nullptr;
   auto* output = send ? reinterpret_cast<uint8_t*>(dst + 1) : reinterpret_cast<uint8_t*>(dense);

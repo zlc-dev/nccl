@@ -37,7 +37,8 @@ struct ncclP2pRequest {
 
 struct p2pConnectInfo {
   int rank;
-  int read;
+  uint16_t read;
+  uint16_t zipRaw; // Sender selects the FIFO format for both ends of this connection.
   struct ncclP2pBuff p2pBuff;
   // Used by CE memcpy
   ncclShmIpcDesc_t desc;
@@ -401,14 +402,15 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   int useRead, intermediateRank;
   NCCLCHECK(p2pGetInfo(comm, myInfo, peerInfo, &useRead, &intermediateRank));
   if (useMemcpy) useRead = 0;
-  if (connIndex == NCCL_CONN_ZIPCCL && intermediateRank == -1 && !useMemcpy &&
-      ncclTopoDirectNVLink(comm->topo, myInfo->rank, peerInfo->rank)) {
-    send->conn.flags |= NCCL_ZIP_RAW_SEND;
+  static_assert(sizeof(struct p2pConnectInfo) <= sizeof(struct ncclConnect), "p2p Connect Info is too big");
+  struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;
+  info->zipRaw = connIndex == NCCL_CONN_ZIPCCL && intermediateRank == -1 && !useMemcpy &&
+                 ncclTopoDirectNVLink(comm->topo, myInfo->rank, peerInfo->rank);
+  if (info->zipRaw) {
+    send->conn.flags |= NCCL_ZIP_RAW;
     INFO(NCCL_TUNING, "ZipCCL channel %02d : %d -> %d NVLink raw BF16", channelId, myInfo->rank, peerInfo->rank);
   }
 
-  static_assert(sizeof(struct p2pConnectInfo) <= sizeof(struct ncclConnect), "p2p Connect Info is too big");
-  struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;
   info->read = useRead;
   // For CollNet, use write for scatter-reduce (conn 1), read for broadcast-gather (conn 0)
   if ((graph && connIndex == 1) || connIndex == NCCL_CONN_ZIPCCL) info->read = 0;
@@ -489,6 +491,7 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
 
   static_assert(sizeof(struct p2pConnectInfo) <= sizeof(struct ncclConnect), "p2p Connect Info is too big");
   struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;
+  info->zipRaw = 0;
   info->read = useRead;
   // For CollNet, use write for scatter-reduce (conn 1), read for broadcast-gather (conn 0)
   if ((graph && connIndex == 1) || connIndex == NCCL_CONN_ZIPCCL) info->read = 0;
@@ -590,6 +593,7 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
                             struct ncclConnector* recv) {
   struct p2pResources* resources = (struct p2pResources*)recv->transportResources;
   struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;
+  if (recv->connIndex == NCCL_CONN_ZIPCCL && info->zipRaw) recv->conn.flags |= NCCL_ZIP_RAW;
 
   struct ncclSendMem* remDevMem = NULL;
 

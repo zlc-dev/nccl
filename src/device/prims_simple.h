@@ -317,8 +317,11 @@ public:
   __device__ __forceinline__ void syncCodecWorkers() {
     subBarrier();
   }
+  __device__ __forceinline__ bool zipRawRecv() const {
+    return ncclShmem.groups[group].recvConns[0]->flags & NCCL_ZIP_RAW;
+  }
   __device__ __forceinline__ bool zipRawSend() const {
-    return ncclShmem.groups[group].sendConns[0]->flags & NCCL_ZIP_RAW_SEND;
+    return ncclShmem.groups[group].sendConns[0]->flags & NCCL_ZIP_RAW;
   }
   // CTA 0 consumes both DRC slices and posts head. The follower only needs
   // to advance its private receive cursor before the next DRE.

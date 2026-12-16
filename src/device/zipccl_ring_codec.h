@@ -9,8 +9,8 @@ struct ZipCclRingProcess {
   ncclDevWorkColl* work;
   intptr_t inpIx, outIx;
   int eltN;
-  bool overlap = false;
-  bool rawSend = false;
+  bool overlap;
+  bool rawRecv, rawSend;
 
   __device__ static uint64_t& fifoStep() {
     __shared__ uint64_t step;
@@ -39,7 +39,7 @@ struct ZipCclRingProcess {
     int bytes = ncclZipRing::run<Op>(*prims, tid, local, n, work->zipSigma,
         recv ? static_cast<const RingFrameHeader*>(srcs[0]) : nullptr,
         send ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(),
-        outliers, overlap, rawSend);
+        outliers, overlap, rawRecv, rawSend);
     if (send && tid == 0 && blockIdx.y == 0) sizes[0] = bytes / sizeof(uint16_t);
   }
 };
@@ -49,17 +49,18 @@ struct ReduceScatterRingCodec<__nv_bfloat16, FuncSum<__nv_bfloat16>, ProtoSimple
   static constexpr bool IsEncoded = true;
   static_assert(Steps * ncclZipFifoSlices == NCCL_STEPS, "ZipCCL counter count must match the FIFO");
   using Op = zipccl::device::SegmentOp;
+  bool rawRecv, rawSend;
 
-  template<class P> static __device__ void encodeSend(P& p, ncclDevWorkColl* w, intptr_t in, int n, bool hasPrev = false) {
-    p.template process<0, 1, true>(ZipCclRingProcess<P, Op::Encode>{&p, w, in, 0, n, hasPrev, p.zipRawSend()});
+  template<class P> __device__ void encodeSend(P& p, ncclDevWorkColl* w, intptr_t in, int n, bool hasPrev = false) const {
+    p.template process<0, 1, true>(ZipCclRingProcess<P, Op::Encode>{&p, w, in, 0, n, hasPrev, false, rawSend});
   }
-  template<class P> static __device__ void decodeReduceEncodeSend(P& p, ncclDevWorkColl* w, intptr_t in, int n) {
-    p.template process<1, 1, true>(ZipCclRingProcess<P, Op::Dre>{&p, w, in, 0, n, false, p.zipRawSend()});
+  template<class P> __device__ void decodeReduceEncodeSend(P& p, ncclDevWorkColl* w, intptr_t in, int n) const {
+    p.template process<1, 1, true>(ZipCclRingProcess<P, Op::Dre>{&p, w, in, 0, n, false, rawRecv, rawSend});
   }
-  template<class P> static __device__ void decodeReduceCopy(P& p, ncclDevWorkColl* w, intptr_t in,
-                                                            intptr_t out, int n, bool, bool hasNext = false) {
+  template<class P> __device__ void decodeReduceCopy(P& p, ncclDevWorkColl* w, intptr_t in,
+                                                     intptr_t out, int n, bool, bool hasNext = false) const {
     if (hasNext && blockIdx.y != 0) return p.zipSkipRecvChunk();
-    p.template process<1, 0, true>(ZipCclRingProcess<P, Op::Copy>{&p, w, in, out, n, hasNext});
+    p.template process<1, 0, true>(ZipCclRingProcess<P, Op::Copy>{&p, w, in, out, n, hasNext, rawRecv, false});
   }
 };
 #endif
