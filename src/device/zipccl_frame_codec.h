@@ -69,10 +69,24 @@ __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, co
       first = stride + __shfl_sync(0xffffffffu, ticket, 0);
     }
   }
-  const unsigned segments = layout.segments;
   auto* buf = scratch + warp * kSegmentScratchBytes;
   auto* indices = indexScratch();
-  const unsigned full = n / kDreValuesPerWarp;
+  unsigned end = layout.segments;
+  unsigned full = n / kDreValuesPerWarp;
+  if constexpr (Op == SegmentOp::Copy) {
+    // DRC owns contiguous ranges. Each warp loads only its own indices.
+    const unsigned segments = layout.segments;
+    auto boundary = [&](unsigned worker) {
+      return solo ? worker * segments / ncclZipWorkerWarps
+                  : worker * segments / (ncclZipWorkerWarps * ncclZipCtasPerChannel);
+    };
+    end = boundary(first + 1);
+    first = boundary(first);
+    full = min(end, full);
+    const unsigned index = first + lane;
+    if (index < end) indices[index] = src.segment_indices[index];
+    __syncwarp();
+  }
   unsigned seg = first;
   // Delay the ticket broadcast so the atomic can overlap segment processing.
   while (seg < full) {
@@ -83,10 +97,10 @@ __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, co
     const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[seg];
     ProcessSegment<Op, InputWindow, OutputWindow>(
         src, base, local, next, dst, seg, entry, buf, &counter->outlierBytes);
-    if constexpr (Op != SegmentOp::Copy) ticket = __shfl_sync(0xffffffffu, ticket, 0);
-    seg = stride + ticket;
+    if constexpr (Op == SegmentOp::Copy) ++seg;
+    else seg = stride + __shfl_sync(0xffffffffu, ticket, 0);
   }
-  if (seg < segments) {
+  if (seg < end) {
     const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[seg];
     ProcessTail<Op>(src, base, local, n, next, dst, seg, entry, buf, &counter->outlierBytes);
   }
@@ -124,7 +138,7 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
   const unsigned slot = (step % NCCL_STEPS) / stepsPerSlice;
   auto* counter = &state.reservations[slot];
   if constexpr (encode) outliers += slot * ncclZipOutlierBytes;
-  if constexpr (decode) {
+  if constexpr (Op == SegmentOp::Dre) {
     const auto layout = FrameLayout(n);
     if (tid < layout.segments) indexScratch()[tid] = MakeInput(input, layout).segment_indices[tid];
   }
@@ -144,7 +158,7 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
     }
     next = __shfl_sync(0xffffffffu, next, 0);
   }
-  if constexpr (decode) p.syncCodecWorkers();
+  if constexpr (Op == SegmentOp::Dre) p.syncCodecWorkers();
   if (base & 1) dispatch<Op, WindowParity::Odd>(input, output, local, n, base, next, counter, outliers, overlap);
   else dispatch<Op, WindowParity::Even>(input, output, local, n, base, next, counter, outliers, overlap);
   // A solo DRC needs only the normal Simple barrier before posting head.
