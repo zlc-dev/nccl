@@ -235,9 +235,11 @@ struct ncclNvls {
 #define NCCL_CONN_ZIPCCL 2
 constexpr int ncclZipSlicesPerChunk = 2;
 constexpr int ncclZipCtasPerChannel = 2;
+constexpr int ncclZipFifoSlices = 4;
 struct alignas(16) ncclZipChannelState {
-  unsigned arrivals;
-  unsigned outlierBytes[ncclZipSlicesPerChunk];
+  uint64_t sendDone, recvDone;
+  unsigned stageArrivals;
+  unsigned reservations[ncclZipFifoSlices]; // Segment tickets (11 bits) and outlier bytes (21 bits).
 };
 #define NCCL_MAX_CONNS 3
 constexpr int ncclZipMinSliceBytes = 512 << 10;

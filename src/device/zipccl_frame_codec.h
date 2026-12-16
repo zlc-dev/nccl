@@ -4,19 +4,26 @@
 
 namespace ncclZipRing {
 using namespace zipccl::device;
-static_assert(ncclZipCtasPerChannel == 2, "pair barrier requires two CTAs");
-static_assert(ncclZipSlicesPerChunk >= 2, "counter reuse requires an intervening slice");
-static_assert(ncclZipRawSliceBytes <= 2 * kDreValuesPerWarp * ncclZipWorkerWarps *
-              ncclZipCtasPerChannel * kIndicesPerWarp, "index scratch too small");
+static_assert(ncclZipCtasPerChannel == 2, "one publisher and one follower per channel");
+constexpr unsigned stepsPerSlice = NCCL_STEPS / ncclZipFifoSlices;
+constexpr unsigned maxSegments = FrameLayout(ncclZipRawSliceBytes / sizeof(uint16_t)).segments;
+static_assert(maxSegments <= ncclZipWorkerWarps * kIndicesPerWarp, "index scratch too small");
+static_assert(maxSegments < (1u << (32 - kTicketShift)) && maxSegments * kDreValuesPerWarp <= kOffsetMask,
+              "packed segment reservation overflow");
 
-// Each pair of arrivals advances the generation. An early CTA can enter the
-// next generation but cannot finish it until its peer has observed this one.
-template<bool Staging, class P>
-__device__ inline void join(P& p, int tid, ncclZipChannelState& state) {
+__device__ __forceinline__ unsigned* indexScratch() {
+  auto* scratch = static_cast<unsigned char*>(ncclScratchForWarp(0));
+  return reinterpret_cast<unsigned*>(scratch + ncclZipWorkerWarps * kSegmentScratchBytes);
+}
+
+// The single staging frame must be complete before decoding and fully consumed
+// before either CTA begins overwriting it for the next receive.
+template<bool BeforeDecode, class P>
+__device__ inline void stageJoin(P& p, int tid, ncclZipChannelState& state) {
   p.syncCodecWorkers();
   if (tid == 0) {
-    constexpr auto scope = Staging ? cuda::thread_scope_device : cuda::thread_scope_system;
-    cuda::atomic_ref<unsigned, scope> arrivals(state.arrivals);
+    constexpr auto scope = BeforeDecode ? cuda::thread_scope_device : cuda::thread_scope_system;
+    cuda::atomic_ref<unsigned, scope> arrivals(state.stageArrivals);
     unsigned old = arrivals.fetch_add(1u, cuda::memory_order_acq_rel);
     if (!(old & 1)) {
       int abort = 0, spins = 0;
@@ -24,8 +31,24 @@ __device__ inline void join(P& p, int tid, ncclZipChannelState& state) {
         if (checkAbort(abort, 1, spins)) break;
     }
   }
-  // After compute only the leader consumes the result. process() barriers before posting.
-  if constexpr (Staging) p.syncCodecWorkers();
+  p.syncCodecWorkers();
+}
+
+// A later release from CTA 1 also covers its earlier slices. FIFO credits bound
+// how far ahead it can run. Only CTA 0 needs to wait before posting head/tail.
+template<class P>
+__device__ inline void finishSlice(P& p, int tid, uint64_t& completed, uint64_t step) {
+  p.syncCodecWorkers();
+  if (tid != 0) return;
+  cuda::atomic_ref<uint64_t, cuda::thread_scope_system> done(completed);
+  const uint64_t target = step + stepsPerSlice;
+  if (blockIdx.y != 0) {
+    done.store(target, cuda::memory_order_release);
+  } else {
+    int abort = 0, spins = 0;
+    while (done.load(cuda::memory_order_acquire) < target)
+      if (checkAbort(abort, 1, spins)) break;
+  }
 }
 
 __device__ inline unsigned window(float sigma) {
@@ -54,9 +77,9 @@ __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, co
   const unsigned first = warp * ncclZipCtasPerChannel + blockIdx.y;
   const unsigned segments = layout.segments;
   auto* buf = scratch + warp * kSegmentScratchBytes;
-  auto* indices = reinterpret_cast<unsigned*>(scratch + ncclZipWorkerWarps * kSegmentScratchBytes)
-                  + warp * kIndicesPerWarp;
-  if constexpr (Op != SegmentOp::Encode) {
+  auto* indices = indexScratch();
+  if constexpr (Op == SegmentOp::Copy) {
+    indices += warp * kIndicesPerWarp;
     unsigned index = first + lane * stride;
     if (index < segments) indices[lane] = src.segment_indices[index];
     __syncwarp();
@@ -65,13 +88,17 @@ __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, co
       (Op != SegmentOp::Copy || !(reinterpret_cast<uintptr_t>(output) & 15));
   const unsigned full = aligned ? n / kDreValuesPerWarp : 0;
   unsigned seg = first, r = 0;
-  for (; seg < full; seg += stride, ++r) {
-    const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[r];
-    ProcessSegment<true, Op, InputWindow, OutputWindow>(src, base, local, n, next, dst, seg, entry, buf, counter);
+  // The first stride is reserved for the initial warps. Copy returns seg for
+  // static striding; Encode/DRE return the ticket from the outlier reservation.
+  for (; seg < full; ++r) {
+    const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[Op == SegmentOp::Copy ? r : seg];
+    seg = stride + ProcessSegment<true, Op, InputWindow, OutputWindow>(
+        src, base, local, n, next, dst, seg, entry, buf, counter);
   }
-  for (; seg < segments; seg += stride, ++r) {
-    const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[r];
-    ProcessSegment<false, Op, InputWindow, OutputWindow>(src, base, local, n, next, dst, seg, entry, buf, counter);
+  for (; seg < segments; ++r) {
+    const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[Op == SegmentOp::Copy ? r : seg];
+    seg = stride + ProcessSegment<false, Op, InputWindow, OutputWindow>(
+        src, base, local, n, next, dst, seg, entry, buf, counter);
   }
 }
 
@@ -88,7 +115,7 @@ __device__ __forceinline__ void dispatch(const uint8_t* input, uint8_t* output, 
 template<SegmentOp Op, class P>
 __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float* suppliedSigma,
                    const RingFrameHeader* src, RingFrameHeader* dst, uint16_t* dense,
-                   ncclZipChannelState& state, unsigned slice, uint8_t* staging, unsigned capacity) {
+                   ncclZipChannelState& state, uint64_t step, uint8_t* staging, unsigned capacity) {
   constexpr bool decode = Op != SegmentOp::Encode, encode = Op != SegmentOp::Copy;
   const bool leader = blockIdx.y == 0 && tid == 0;
   if (decode && staging) {
@@ -100,12 +127,16 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
     for (unsigned j = (bytes & ~15u) + blockIdx.y * ncclZipWorkerWarps * 32 + tid; j < bytes; j += stride)
       staging[j] = reinterpret_cast<const uint8_t*>(src)[j];
     src = reinterpret_cast<const RingFrameHeader*>(staging);
-    join<true>(p, tid, state);
+    stageJoin<true>(p, tid, state);
   }
   if (ncclShmem.aborted) return 0;
   const auto* input = decode ? reinterpret_cast<const uint8_t*>(src + 1) : nullptr;
   auto* output = encode ? reinterpret_cast<uint8_t*>(dst + 1) : reinterpret_cast<uint8_t*>(dense);
-  auto* counter = &state.outlierBytes[slice];
+  auto* counter = &state.reservations[(step % NCCL_STEPS) / stepsPerSlice];
+  if constexpr (Op == SegmentOp::Dre) {
+    const auto layout = FrameLayout(n);
+    if (tid < layout.segments) indexScratch()[tid] = MakeInput(input, layout).segment_indices[tid];
+  }
   const unsigned base = decode ? src->base : 0;
   unsigned next = 0;
   float sigma = 0;
@@ -122,13 +153,15 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
     }
     next = __shfl_sync(0xffffffffu, next, 0);
   }
+  if constexpr (Op == SegmentOp::Dre) p.syncCodecWorkers();
   if (base & 1) dispatch<Op, WindowParity::Odd>(input, output, local, n, base, next, counter);
   else dispatch<Op, WindowParity::Even>(input, output, local, n, base, next, counter);
-  join<false>(p, tid, state);
+  if (decode && staging) stageJoin<false>(p, tid, state);
+  else finishSlice(p, tid, encode ? state.sendDone : state.recvDone, step);
   if (leader && encode && !ncclShmem.aborted) {
-    unsigned bytes = sizeof(RingFrameHeader) + FrameLayout(n).outliers + *counter;
+    unsigned bytes = sizeof(RingFrameHeader) + FrameLayout(n).outliers + (*counter & kOffsetMask);
     *dst = {n, contributors, uint16_t(next), 0, sigma, bytes};
-    // Initially zero. Both CTAs must join on the next slice before reusing this counter.
+    // Reset before posting; neither CTA can reuse this FIFO slot until credit returns.
     *counter = 0;
     return bytes;
   }

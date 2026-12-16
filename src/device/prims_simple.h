@@ -352,6 +352,10 @@ public:
         int nsend, nrecv;
         if (flags & (Recv * RoleWaitRecv | Send * RoleWaitSend)) {
           const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
+          if constexpr (Zip) {
+            // Use the send step for Encode/DRE and the receive step for final Copy.
+            if (isSendNotRecv || !Send) fn.fifoStep() = step;
+          }
           int spins = 0;
 #ifdef ZIPCCL_STAGE_TIMING
           bool polling = trace && connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice;
@@ -425,12 +429,18 @@ public:
           tid, nworkers, slice, stepSize * StepPerSlice, nrecv, ncclShmem.groups[group].srcs, nsend,
           ncclShmem.groups[group].dsts, ncclShmem.groups[group].dstSizes, sendDirectFlag, recvDirectFlag);
       }
+      if constexpr (Zip) {
+        if (blockIdx.y != 0) {
+          if (flags & (Recv * RoleWaitRecv | Send * RoleWaitSend)) step += StepPerSlice;
+          continue;
+        }
+      }
       barrier();
 #ifdef ZIPCCL_STAGE_TIMING
       if (trace && tid == 0) trace->codecEnd = zipStageTime();
 #endif
       int32_t dstSize = 0;
-      if ((!Zip || blockIdx.y == 0) && (flags & Send * RolePostSend)) {
+      if (flags & Send * RolePostSend) {
         // Yes, for some template arguments this code will be unreachable.  That's fine.
         // coverity[dead_error_begin]
         dstSize = ncclShmem.groups[group].dstSizes[index];
@@ -448,8 +458,7 @@ public:
         if (recordPost) trace->postBegin = zipStageTime();
 #endif
         if constexpr (Zip) {
-          // The codec joins both CTAs before returning. Publish each slice once.
-          if (blockIdx.y == 0 && !ncclShmem.aborted) st_release_sys_global(connStepPtr, step);
+          if (!ncclShmem.aborted) st_release_sys_global(connStepPtr, step);
         } else {
           if (Send && (!Recv || (flags & RolePostSend)) && (dstSize != 0 || (flags & ConnFifoEnabled))) {
             fence_acq_rel_sys();
@@ -548,7 +557,7 @@ private:
     step = roundUp(conn->step, SlicePerChunk * StepPerSlice);
     if (flags & RolePostRecv) {
       connStepPtr = conn->head;
-      if (!zip || blockIdx.y == 0) *connStepPtr = step; // Return credits in case we rounded up.
+      *connStepPtr = step; // Return credits in case we rounded up.
     }
     if (flags & RoleWaitRecv) {
       // WaitRecv role saves since that's who needs it in setDataPtrs()
@@ -605,7 +614,7 @@ private:
       if ((flags & PatMode) == 0) ncclShmem.groups[group].sendConns[index] = conn;
       flags |= (conn->flags & NCCL_NVLS_MIN_POLL) ? NvlsMinPolling : 0;
       connStepPtr = conn->head;
-      connStepCache = loadStepValue(connStepPtr);
+      connStepCache = zip ? ld_acquire_sys_global(connStepPtr) : loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
       connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
       if (Direct) {
@@ -719,6 +728,8 @@ public:
       else if (tid < nrecv + nsend) {
         flags |= RoleWaitSend;
         index = tid - nrecv;
+      } else if (zip && blockIdx.y != 0) {
+        // CTA 1 follows the same FIFO credits, but never owns a Post role.
       } else if (nthreads - nsend <= tid) {
         flags |= RolePostSend;
         index = tid - (nthreads - nsend);
@@ -853,7 +864,7 @@ public:
     }
     // Save steps for the next operation
     if (flags & (RolePostSend | RolePostRecv)) {
-      if (!zip || blockIdx.y == 0) conn->step = step;
+      conn->step = step;
     }
     if ((flags & NetRegMode) && (flags & RoleWaitSend)) {
       // Make sure we wait until the proxy has sent data before we return.

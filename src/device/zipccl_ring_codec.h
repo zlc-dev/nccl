@@ -10,6 +10,11 @@ struct ZipCclRingProcess {
   intptr_t inpIx, outIx;
   int eltN;
 
+  __device__ static uint64_t& fifoStep() {
+    __shared__ uint64_t step;
+    return step;
+  }
+
   __device__ int sliceSize() const { return divUp(eltN, 16 * ncclZipSlicesPerChunk) * 16; }
   __device__ int sliceElements(int slice) const {
     return min(sliceSize(), max(0, eltN - slice * sliceSize()));
@@ -32,7 +37,7 @@ struct ZipCclRingProcess {
     auto* dense = encode ? nullptr : static_cast<uint16_t*>(work->recvbuff) + outIx + begin;
     int bytes = ncclZipRing::run<Op>(*prims, tid, local, n, work->zipSigma,
         decode ? static_cast<const RingFrameHeader*>(srcs[0]) : nullptr,
-        encode ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], slice, staged, capacity);
+        encode ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(), staged, capacity);
     if (encode && tid == 0 && blockIdx.y == 0) sizes[0] = bytes / sizeof(uint16_t);
   }
 };
@@ -40,6 +45,7 @@ struct ZipCclRingProcess {
 template<int Slices, int Steps, int Unroll, int Srcs, int Dsts>
 struct ReduceScatterRingCodec<__nv_bfloat16, FuncSum<__nv_bfloat16>, ProtoSimple<Slices, Steps, Unroll, Srcs, Dsts>> {
   static constexpr bool IsEncoded = true;
+  static_assert(Steps * ncclZipFifoSlices == NCCL_STEPS, "ZipCCL counter count must match the FIFO");
   using Op = zipccl::device::SegmentOp;
 
   template<class P> static __device__ void encodeSend(P& p, ncclDevWorkColl* w, intptr_t in, int n) {

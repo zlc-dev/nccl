@@ -11,7 +11,7 @@ namespace device {
 constexpr int kWarpSize = 32;
 constexpr int kDreValuesPerWarp = 1024;
 constexpr int kSegmentScratchBytes = 4096;
-constexpr int kIndicesPerWarp = 16;
+constexpr int kIndicesPerWarp = kWarpSize;  // One prefetch per worker thread.
 __host__ __device__ constexpr int RingDreScratchBytes(int warps) {
     return warps * (kSegmentScratchBytes + kIndicesPerWarp * sizeof(unsigned));
 }
