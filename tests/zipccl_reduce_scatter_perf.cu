@@ -25,6 +25,11 @@
 
 #ifdef ZIPCCL_BENCH_MPI
 #include <mpi.h>
+#else
+#include <arpa/inet.h>
+#include <array>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #endif
 
 namespace {
@@ -49,6 +54,10 @@ struct Options {
   bool supplySigma = false;
   bool allOutliers = false;
   Mix mix = Mix::None;
+#ifndef ZIPCCL_BENCH_MPI
+  int nodes = 1, nodeRank = -1;
+  sockaddr_in master{};
+#endif
 };
 
 void usage() {
@@ -58,11 +67,13 @@ void usage() {
        "Without --sigma, generate inputs at sigma=0.02 and supply that device scalar.\n"
        "--all-outliers uses positive BF16 inputs and supplies device sigma=0 to ZipCCL.\n"
        "Sizes are total uncompressed send bytes per GPU. K/M/G use powers of 1024.\n"
-       "Each GPU receives size / GPUs bytes. BF16 Sum, out-of-place.");
+       "Each GPU receives size / global ranks bytes. BF16 Sum, out-of-place.");
 #ifdef ZIPCCL_BENCH_MPI
   puts("Launch with mpirun, one process per GPU. -g defaults to the MPI world size.");
 #else
-  puts("Launches one process per GPU on the local node.");
+  puts("-g is GPUs per node. Launch once per node, one process per local GPU.\n"
+       "Multi-node: --nodes N --node-rank 0..N-1 --master IPv4:port (node 0).\n"
+       "Use identical benchmark settings on all nodes.");
 #endif
 }
 
@@ -99,6 +110,17 @@ Options parse(int argc, char** argv, int defaultGpus = 4) {
     if (key == "-b") o.begin = number(val, true);
     else if (key == "-e") o.end = number(val, true);
     else if (key == "--seed") o.seed = number(val);
+#ifndef ZIPCCL_BENCH_MPI
+    else if (key == "--master") {
+      auto pos = val.find(':');
+      if (pos == std::string::npos || inet_pton(AF_INET, val.substr(0, pos).c_str(), &o.master.sin_addr) != 1)
+        throw std::invalid_argument("--master requires IPv4:port");
+      auto port = number(val.substr(pos + 1));
+      if (!port || port > 65535) throw std::invalid_argument("invalid master port");
+      o.master.sin_family = AF_INET;
+      o.master.sin_port = htons(port);
+    }
+#endif
     else if (key == "--mix") {
       if (val == "separate") o.mix = Mix::Separate;
       else if (val == "grouped") o.mix = Mix::Grouped;
@@ -113,6 +135,10 @@ Options parse(int argc, char** argv, int defaultGpus = 4) {
       auto v = number(val);
       if (v > INT_MAX) throw std::invalid_argument("integer too large: " + val);
       if (key == "-g") o.gpus = int(v);
+#ifndef ZIPCCL_BENCH_MPI
+      else if (key == "--nodes") o.nodes = int(v);
+      else if (key == "--node-rank") o.nodeRank = int(v);
+#endif
       else if (key == "-f") o.factor = int(v);
       else if (key == "-w") o.warmup = int(v);
       else if (key == "-n") o.iterations = int(v);
@@ -120,6 +146,13 @@ Options parse(int argc, char** argv, int defaultGpus = 4) {
       else throw std::invalid_argument("unknown option: " + key);
     }
   }
+#ifndef ZIPCCL_BENCH_MPI
+  if (o.nodes == 1 && o.nodeRank == -1) o.nodeRank = 0;
+  if (o.nodes < 1 || o.nodeRank < 0 || o.nodeRank >= o.nodes ||
+      (o.nodes > 1) != (o.master.sin_port != 0) || o.gpus > INT_MAX / o.nodes)
+    throw std::invalid_argument("check --nodes, --node-rank, --master IPv4:port and GPUs per node");
+  o.gpus *= o.nodes;
+#endif
   if (o.gpus < 1 || o.begin < sizeof(BF)*o.gpus || o.end < o.begin ||
       o.factor < 2 || !o.iterations || o.validate > 1)
     throw std::invalid_argument("invalid size range, GPU count, factor, iteration count or check mode");
@@ -235,6 +268,7 @@ struct SharedRun {
   pthread_barrier_t barrier;
   ncclUniqueId id;
   RankResult* results;
+  RankResult total;
 
   void wait() {
     int result = pthread_barrier_wait(&barrier);
@@ -242,23 +276,129 @@ struct SharedRun {
       throw std::runtime_error(std::string("pthread_barrier_wait: ") + std::strerror(result));
   }
 
-  ncclUniqueId uniqueId(int rank) {
-    if (rank == 0) CHECK(ncclGetUniqueId(&id));
-    wait();
-    return id;
-  }
+};
 
-  RankResult collect(int rank, int ranks, RankResult local) {
-    results[rank] = local;
-    wait();
-    RankResult total{};
-    if (rank == 0) {
-      for (int r = 0; r < ranks; ++r) {
-        total.seconds = std::max(total.seconds, results[r].seconds);
-        total.wrong += results[r].wrong;
+int socketCheck(int rc, const char* op) {
+  if (rc < 0) throw std::runtime_error(std::string(op) + ": " + std::strerror(errno));
+  return rc;
+}
+
+template<typename T>
+void transfer(int fd, T& value, bool sending) {
+  char* p = reinterpret_cast<char*>(&value);
+  size_t left = sizeof(value);
+  while (left) {
+    int n = sending ? send(fd, p, left, MSG_NOSIGNAL) : recv(fd, p, left, 0);
+    if (n < 0 && errno == EINTR) continue;
+    socketCheck(n, sending ? "control send" : "control recv");
+    if (!n) throw std::runtime_error("control connection closed by peer");
+    p += n;
+    left -= n;
+  }
+}
+
+// Only local rank zero opens sockets, after fork. Worker exit closes them.
+struct NodeRun {
+  SharedRun& shared;
+  int localRank, localSize;
+  bool root, multiNode;
+  std::vector<int> peers;
+
+  NodeRun(SharedRun& s, const Options& o, int local)
+      : shared(s), localRank(local), localSize(o.gpus / o.nodes), root(o.nodeRank == 0), multiNode(o.nodes > 1) {
+    if (localRank || o.nodes == 1) return;
+    fprintf(stderr, "# node %d/%d, ranks %d..%d, master %s:%d\n", o.nodeRank, o.nodes,
+            o.nodeRank * localSize, (o.nodeRank + 1) * localSize - 1,
+            inet_ntoa(o.master.sin_addr), ntohs(o.master.sin_port));
+    uint32_t sigma;
+    memcpy(&sigma, &o.sigma, sizeof(sigma));
+    using Config = std::array<uint64_t, 14>;
+    Config config{1, unsigned(o.nodes), unsigned(o.gpus), o.begin, o.end, unsigned(o.factor),
+                  unsigned(o.warmup), unsigned(o.iterations), unsigned(o.validate), o.seed,
+                  sigma, o.native, o.allOutliers, unsigned(o.mix)};
+    auto address = reinterpret_cast<const sockaddr*>(&o.master);
+    auto openSocket = [] {
+      int fd = socketCheck(socket(AF_INET, SOCK_STREAM, 0), "control socket");
+      timeval timeout{180, 0};
+      int one = 1;
+      socketCheck(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), "recv timeout");
+      socketCheck(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)), "send timeout");
+      socketCheck(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)), "TCP_NODELAY");
+      return fd;
+    };
+    if (root) {
+      int listener = openSocket(), one = 1;
+      socketCheck(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)), "SO_REUSEADDR");
+      socketCheck(bind(listener, address, sizeof(o.master)), "bind master");
+      socketCheck(listen(listener, o.nodes), "listen");
+      std::vector<bool> seen(o.nodes);
+      for (int i = 1; i < o.nodes; ++i) {
+        int fd = socketCheck(accept(listener, nullptr, nullptr), "accept node");
+        int node;
+        Config remote;
+        transfer(fd, node, false);
+        transfer(fd, remote, false);
+        if (node <= 0 || node >= o.nodes || seen[node] || remote != config)
+          throw std::runtime_error("duplicate/invalid node rank or mismatched benchmark settings: node " + std::to_string(node));
+        seen[node] = true;
+        peers.push_back(fd);
+      }
+      close(listener);
+    } else {
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+      for (;;) {
+        int fd = openSocket();
+        if (connect(fd, address, sizeof(o.master)) == 0) {
+          int node = o.nodeRank;
+          transfer(fd, node, true);
+          transfer(fd, config, true);
+          peers.push_back(fd);
+          break;
+        }
+        if (errno != ECONNREFUSED || std::chrono::steady_clock::now() >= deadline)
+          socketCheck(-1, "connect master");
+        close(fd);
+        usleep(200000);
       }
     }
-    return total;
+  }
+
+  ncclUniqueId uniqueId(int rank) {
+    if (rank == 0) CHECK(ncclGetUniqueId(&shared.id));
+    for (int fd : peers) transfer(fd, shared.id, root);
+    shared.wait();
+    return shared.id;
+  }
+
+  void wait() {
+    shared.wait();
+    if (!multiNode) return;
+    char ready = 1;
+    for (int fd : peers) transfer(fd, ready, !root);
+    for (int fd : peers) transfer(fd, ready, root);
+    shared.wait();
+  }
+
+  RankResult collect(int, int, RankResult local) {
+    shared.results[localRank] = local;
+    shared.wait();
+    if (localRank == 0) {
+      RankResult total{};
+      auto add = [&](RankResult r) {
+        total.seconds = std::max(total.seconds, r.seconds);
+        total.wrong += r.wrong;
+      };
+      for (int i = 0; i < localSize; ++i) add(shared.results[i]);
+      for (int fd : peers) {
+        RankResult remote = total;
+        transfer(fd, remote, !root);
+        if (root) add(remote);
+      }
+      for (int fd : peers) transfer(fd, total, root);
+      shared.total = total;
+    }
+    shared.wait();
+    return shared.total;
   }
 };
 
@@ -361,6 +501,7 @@ int runRank(const Options& o, int rank, int localRank, Run& shared) {
     }
 
     const RankResult total = shared.collect(rank, o.gpus, {seconds, wrong});
+    passed &= total.wrong == 0;
     if (rank == 0) {
       seconds = total.seconds;
       wrong = total.wrong;
@@ -368,7 +509,6 @@ int runRank(const Options& o, int rank, int localRank, Run& shared) {
       printf("%16zu %15zu %9.2f %11.3f %11.3f ", bytes, count, seconds * 1e6, alg, alg * (o.gpus - 1) / o.gpus);
       if (o.validate) printf("%llu\n", wrong);
       else puts("off");
-      passed &= wrong == 0;
       fflush(stdout);
     }
     if (requested > o.end / o.factor) break;
@@ -387,18 +527,19 @@ int runRank(const Options& o, int rank, int localRank, Run& shared) {
 
 #ifndef ZIPCCL_BENCH_MPI
 int runProcesses(const Options& o) {
+  const int localSize = o.gpus / o.nodes;
   std::vector<pid_t> children;
-  children.reserve(o.gpus);
-  size_t bytes = sizeof(SharedRun) + size_t(o.gpus) * sizeof(RankResult);
+  children.reserve(localSize);
+  size_t bytes = sizeof(SharedRun) + size_t(localSize) * sizeof(RankResult);
   void* mapping = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (mapping == MAP_FAILED) throw std::runtime_error(std::string("mmap: ") + std::strerror(errno));
   auto* shared = new (mapping) SharedRun{};
-  shared->results = new (shared + 1) RankResult[o.gpus]{};
+  shared->results = new (shared + 1) RankResult[localSize]{};
   pthread_barrierattr_t attr;
   int error = pthread_barrierattr_init(&attr);
   if (!error) {
     error = pthread_barrierattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
-    if (!error) error = pthread_barrier_init(&shared->barrier, &attr, o.gpus);
+    if (!error) error = pthread_barrier_init(&shared->barrier, &attr, localSize);
     pthread_barrierattr_destroy(&attr);
   }
   if (error) {
@@ -409,12 +550,14 @@ int runProcesses(const Options& o) {
   // The parent only launches and reaps children. CUDA is initialized inside each rank.
   const pid_t parent = getpid();
   int result = 0;
-  for (int rank = 0; rank < o.gpus; ++rank) {
+  for (int local = 0; local < localSize; ++local) {
+    int rank = o.nodeRank * localSize + local;
     pid_t child = fork();
     if (child == 0) {
       if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent) _exit(1);
       try {
-        _exit(runRank(o, rank, rank, *shared));
+        NodeRun run(*shared, o, local);
+        _exit(runRank(o, rank, local, run));
       } catch (const std::exception& e) {
         fprintf(stderr, "rank %d: %s\n", rank, e.what());
         _exit(1);
