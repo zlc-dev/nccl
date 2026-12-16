@@ -319,6 +319,7 @@ public:
     subBarrier();
   }
   __device__ bool zipStageRecv() const {
+    if constexpr (!ncclZipEnableRecvStage) return false;
     int prev = ncclShmem.channel.ring.prev;
     return ncclShmem.channel.peers[prev]->recv[NCCL_CONN_ZIPCCL].flags & ncclZipStageRecv;
   }

@@ -292,7 +292,7 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
     for (int c = 0; c < comm->nChannels; ++c) {
       const auto& channel = comm->channels[c];
       const auto& recv = channel.peers[channel.ring.prev]->recv[NCCL_CONN_ZIPCCL];
-      const bool staged = (recv.conn.flags & ncclZipStageRecv) != 0;
+      const bool staged = ncclZipEnableRecvStage && (recv.conn.flags & ncclZipStageRecv) != 0;
       stageRecv |= staged;
       const char* transport = "unknown";
       for (int t = 0; t < NTRANSPORTS; ++t) {

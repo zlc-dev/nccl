@@ -1,4 +1,5 @@
 #pragma once
 
-// Host-backed and indirect receive FIFOs must be staged into local VRAM.
+// Keep the transport flag for A/B testing direct reads from non-local FIFOs.
 constexpr int ncclZipStageRecv = 0x10;
+constexpr bool ncclZipEnableRecvStage = false;

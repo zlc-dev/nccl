@@ -52,7 +52,7 @@ int main() {
   check(cudaFuncSetAttribute(loopback, cudaFuncAttributeMaxDynamicSharedMemorySize, scratch));
   auto* comm = allocate<ncclKernelCommAndChannels>();
   auto* abortFlag = allocate<unsigned>();
-  auto* staging = allocate<uint8_t>(ncclZipFifoSlices * capacity);
+  auto* staging = ncclZipEnableRecvStage ? allocate<uint8_t>(ncclZipFifoSlices * capacity) : nullptr;
   auto* outliers = allocate<uint8_t>(ncclZipFifoSlices * ncclZipOutlierBytes);
   check(cudaMemcpy(&comm->zipSendOutliers, &outliers, sizeof(outliers), cudaMemcpyHostToDevice));
   check(cudaMemcpy(&comm->comm.abortFlag, &abortFlag, sizeof(abortFlag), cudaMemcpyHostToDevice));
@@ -131,5 +131,6 @@ int main() {
   check(cudaFreeHost(host));
   for (void* p : std::vector<void*>{comm, abortFlag, staging, outliers, peer, peers, progress, input, output, sigma, local})
     check(cudaFree(p));
-  puts("PASS: paired CTAs, two Simple slices, local/staged FIFO wraparound, BF16 Encode/DRE/Copy");
+  printf("PASS: paired CTAs, two Simple slices, local/host FIFO wraparound, BF16 Encode/DRE/Copy, stage=%d\n",
+         int(ncclZipEnableRecvStage));
 }
