@@ -1097,6 +1097,14 @@ ncclResult_t ncclTopoPathAllNVLink(struct ncclTopoSystem* system, int* allNvLink
   return ncclSuccess;
 }
 
+// A peer outside this topology (e.g. another fabric clique) has no local path to classify.
+bool ncclTopoDirectNVLink(struct ncclTopoSystem* system, int rank1, int rank2) {
+  int g1, g2;
+  return ncclTopoRankToIndex(system, rank1, &g1, false) == ncclSuccess &&
+         ncclTopoRankToIndex(system, rank2, &g2, false) == ncclSuccess &&
+         system->nodes[GPU].nodes[g1].paths[GPU][g2].type == PATH_NVL;
+}
+
 // Check whether the system is all GPUs connected directly to each other through NVLink/NVSwitch.
 ncclResult_t ncclTopoPathAllDirectNVLink(struct ncclTopoSystem* system, bool* directNvlink) {
   int maxPath;

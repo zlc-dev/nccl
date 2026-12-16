@@ -4,7 +4,10 @@
 
 namespace zipccl {
 namespace device {
-enum class SegmentOp { Encode, Dre, Copy };
+enum class SegmentOp { Encode, Dre, Copy, ReduceEncode };
+
+template<SegmentOp Op>
+constexpr bool DecodesInput = Op == SegmentOp::Dre || Op == SegmentOp::Copy;
 
 struct EncodedInput {
     const std::uint8_t* code_mantissa;
@@ -90,6 +93,26 @@ __device__ __forceinline__ unsigned ZipCCLTileIndex(unsigned i) {
     return i ^ ((i >> 3) & 3);
 }
 
+__device__ __forceinline__ uint4 ZipCCLAddVector(uint4 a, uint4 b) {
+    return make_uint4(ZipCCLAddPair(a.x, b.x), ZipCCLAddPair(a.y, b.y),
+                      ZipCCLAddPair(a.z, b.z), ZipCCLAddPair(a.w, b.w));
+}
+
+// Coalesced raw reads, then regroup the sums into 32 consecutive values per lane.
+__device__ __forceinline__ void ZipCCLRawSumTile(const uint4* a, const uint4* b, uint4* tile,
+                                                uint4 (&sums)[4]) {
+    const unsigned lane = threadIdx.x % 32;
+#pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        const unsigned i = lane + k * 32;
+        tile[ZipCCLTileIndex(i)] = ZipCCLAddVector(a[i], b[i]);
+    }
+    __syncwarp();
+#pragma unroll
+    for (unsigned k = 0; k < 4; ++k) sums[k] = tile[ZipCCLTileIndex(lane * 4 + k)];
+    __syncwarp();  // The encoder reuses the upper half for exponents.
+}
+
 __device__ __forceinline__ void ZipCCLPrefetchB(const uint16_t* b, unsigned seg, unsigned char* shared) {
     const unsigned lane = threadIdx.x % 32;
     // The swizzle only uses the low five bits. Both streams stride by 512 bytes.
@@ -152,7 +175,7 @@ __device__ __forceinline__ unsigned Split821Word(EncodedInput src, unsigned base
     const unsigned mantissa = (word / 32) * 1024 + (word % 32) * 16 + (i & 15) + (i < 16 ? 0 : firstBytes);
     const int shift = (i & 3) * 8 + ((i / 4) & 3) * 2;
     unsigned bits = 0;
-    if constexpr (Op == SegmentOp::Dre || Op == SegmentOp::Copy) {
+    if constexpr (DecodesInput<Op>) {
         const unsigned lo = idx < n ? src.code_mantissa[mantissa] : 0;
         const uint2 pair = src.codes_2bit[word];
         const unsigned packed = i < 16 ? pair.x : pair.y;
@@ -163,6 +186,8 @@ __device__ __forceinline__ unsigned Split821Word(EncodedInput src, unsigned base
             bits = ((src.signs[word] >> lane & 1) << 15) | (e << 7) | (lo & 127);
         }
         read += __popc(mask);
+    } else if constexpr (Op == SegmentOp::ReduceEncode) {
+        if (idx < n) bits = reinterpret_cast<const uint16_t*>(src.code_mantissa)[idx];
     }
     if (idx < n) {
         if constexpr (Op == SegmentOp::Encode) bits = raw[idx];
@@ -238,6 +263,10 @@ __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, 
         const auto* raw = reinterpret_cast<const uint4*>(b) + word * 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) operands[k] = raw[k];
+    } else if constexpr (Op == SegmentOp::ReduceEncode) {
+        ZipCCLRawSumTile(reinterpret_cast<const uint4*>(src.code_mantissa) + seg * 128,
+                         reinterpret_cast<const uint4*>(b) + seg * 128,
+                         reinterpret_cast<uint4*>(shared), operands);
     } else {
         signs = src.signs[word];
         ZipCCLPrefetchB(b, seg, shared);
@@ -248,7 +277,7 @@ __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, 
     const unsigned origin_hi = (origin >> 1) * ones;
     const unsigned origin_lo = (origin & 1u) * msb;
     unsigned mask = 0;
-    if constexpr (Op != SegmentOp::Encode) {
+    if constexpr (DecodesInput<Op>) {
         const auto* lhs = reinterpret_cast<const uint4*>(src.code_mantissa) + seg * 64 + lane;
         lows[0] = lhs[0];
         lows[1] = lhs[32];
@@ -280,12 +309,12 @@ __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         if (!(j & 1)) {
-            if constexpr (Op == SegmentOp::Encode) pair = operands[j / 2];
+            if constexpr (!DecodesInput<Op>) pair = operands[j / 2];
             else pair = ZipCCLReadB(shared, j / 2);
         }
         unsigned x = j & 1 ? pair.z : pair.x;
         unsigned y = j & 1 ? pair.w : pair.y;
-        if constexpr (Op != SegmentOp::Encode) {
+        if constexpr (DecodesInput<Op>) {
             const unsigned lo = Uint4Word(lows[j / 4], j & 3);
             const unsigned sign = (signs << j) & msb;
             const unsigned patch = scratch[j * 32];

@@ -401,6 +401,11 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   int useRead, intermediateRank;
   NCCLCHECK(p2pGetInfo(comm, myInfo, peerInfo, &useRead, &intermediateRank));
   if (useMemcpy) useRead = 0;
+  if (connIndex == NCCL_CONN_ZIPCCL && intermediateRank == -1 && !useMemcpy &&
+      ncclTopoDirectNVLink(comm->topo, myInfo->rank, peerInfo->rank)) {
+    send->conn.flags |= NCCL_ZIP_RAW_SEND;
+    INFO(NCCL_TUNING, "ZipCCL channel %02d : %d -> %d NVLink raw BF16", channelId, myInfo->rank, peerInfo->rank);
+  }
 
   static_assert(sizeof(struct p2pConnectInfo) <= sizeof(struct ncclConnect), "p2p Connect Info is too big");
   struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;

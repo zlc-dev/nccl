@@ -21,7 +21,7 @@ struct alignas(kRingFrameAlignment) RingFrameHeader {
   unsigned elements;
   unsigned contributors;
   uint16_t base;
-  uint16_t reserved;
+  uint16_t raw;  // Dense BF16 on this hop. The next hop still needs sigma and contributors.
   float sigma;
   uint32_t frameBytes;
 };

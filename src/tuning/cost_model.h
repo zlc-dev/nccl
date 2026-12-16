@@ -37,8 +37,8 @@ ncclResult_t ncclTuningCostModelSimModel(int id, struct ncclTuningInput_t* const
 //////////
 // General Models
 // Ring model
-// Relative per-channel throughput measured before the link saturates.
-constexpr float ncclZipRingEfficiency = 0.8f;
+// Conservative per-channel rate for both the Ring model and work threshold.
+constexpr float ncclZipRingEfficiency = 0.7f;
 ncclResult_t ncclTuningRingModelInit(struct ncclComm* comm, int id, int enabled[NCCL_NUM_FUNCTIONS]);
 ncclResult_t ncclTuningRingModelSim(struct ncclTuningInput_t* const inputs, struct ncclTuningResult_t* const tuning);
 

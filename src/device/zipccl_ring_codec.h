@@ -10,6 +10,7 @@ struct ZipCclRingProcess {
   intptr_t inpIx, outIx;
   int eltN;
   bool overlap = false;
+  bool rawSend = false;
 
   __device__ static uint64_t& fifoStep() {
     __shared__ uint64_t step;
@@ -26,20 +27,20 @@ struct ZipCclRingProcess {
                              int nDsts, void** dsts, int32_t* sizes, uint32_t, uint32_t) {
     using namespace zipccl::device;
     static_assert(Slices == ncclZipSlicesPerChunk, "Simple slice count mismatch");
-    constexpr bool decode = Op != SegmentOp::Encode, encode = Op != SegmentOp::Copy;
+    constexpr bool recv = Op != SegmentOp::Encode, send = Op != SegmentOp::Copy;
     const int begin = min(eltN, slice * sliceSize());
     const int n = sliceElements(slice);
-    if ((decode && !nSrcs) || (encode && !nDsts)) return;
+    if ((recv && !nSrcs) || (send && !nDsts)) return;
     auto* comm = reinterpret_cast<ncclKernelCommAndChannels*>(ncclShmem.args.comm);
     const unsigned channel = ncclShmem.channelId;
     const auto* local = static_cast<const uint16_t*>(work->sendbuff) + inpIx + begin;
-    auto* dense = encode ? nullptr : static_cast<uint16_t*>(work->recvbuff) + outIx + begin;
-    auto* outliers = encode ? comm->zipSendOutliers + channel * ncclZipFifoSlices * ncclZipOutlierBytes : nullptr;
+    auto* dense = send ? nullptr : static_cast<uint16_t*>(work->recvbuff) + outIx + begin;
+    auto* outliers = send && !rawSend ? comm->zipSendOutliers + channel * ncclZipFifoSlices * ncclZipOutlierBytes : nullptr;
     int bytes = ncclZipRing::run<Op>(*prims, tid, local, n, work->zipSigma,
-        decode ? static_cast<const RingFrameHeader*>(srcs[0]) : nullptr,
-        encode ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(),
-        outliers, overlap);
-    if (encode && tid == 0 && blockIdx.y == 0) sizes[0] = bytes / sizeof(uint16_t);
+        recv ? static_cast<const RingFrameHeader*>(srcs[0]) : nullptr,
+        send ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(),
+        outliers, overlap, rawSend);
+    if (send && tid == 0 && blockIdx.y == 0) sizes[0] = bytes / sizeof(uint16_t);
   }
 };
 
@@ -50,10 +51,10 @@ struct ReduceScatterRingCodec<__nv_bfloat16, FuncSum<__nv_bfloat16>, ProtoSimple
   using Op = zipccl::device::SegmentOp;
 
   template<class P> static __device__ void encodeSend(P& p, ncclDevWorkColl* w, intptr_t in, int n, bool hasPrev = false) {
-    p.template process<0, 1, true>(ZipCclRingProcess<P, Op::Encode>{&p, w, in, 0, n, hasPrev});
+    p.template process<0, 1, true>(ZipCclRingProcess<P, Op::Encode>{&p, w, in, 0, n, hasPrev, p.zipRawSend()});
   }
   template<class P> static __device__ void decodeReduceEncodeSend(P& p, ncclDevWorkColl* w, intptr_t in, int n) {
-    p.template process<1, 1, true>(ZipCclRingProcess<P, Op::Dre>{&p, w, in, 0, n});
+    p.template process<1, 1, true>(ZipCclRingProcess<P, Op::Dre>{&p, w, in, 0, n, false, p.zipRawSend()});
   }
   template<class P> static __device__ void decodeReduceCopy(P& p, ncclDevWorkColl* w, intptr_t in,
                                                             intptr_t out, int n, bool, bool hasNext = false) {
