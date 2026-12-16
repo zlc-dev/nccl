@@ -292,13 +292,22 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
     for (int c = 0; c < comm->nChannels; ++c) {
       const auto& channel = comm->channels[c];
       const auto& recv = channel.peers[channel.ring.prev]->recv[NCCL_CONN_ZIPCCL];
-      stageRecv |= (recv.conn.flags & ncclZipStageRecv) != 0;
+      const bool staged = (recv.conn.flags & ncclZipStageRecv) != 0;
+      stageRecv |= staged;
+      const char* transport = "unknown";
+      for (int t = 0; t < NTRANSPORTS; ++t) {
+        if (recv.transportComm == &ncclTransports[t]->recv) {
+          transport = ncclTransports[t]->name;
+          break;
+        }
+      }
+      INFO(NCCL_INIT, "ZipCCL recv channel=%d %d -> %d transport=%s stage=%d", c, channel.ring.prev,
+           comm->rank, transport, int(staged));
     }
     if (stageRecv) {
-      const size_t sliceCount = comm->nChannels;
       constexpr size_t frameCapacity = ncclZipStepBytes * REDUCESCATTER_SLICESTEPS;
       uint8_t* frames;
-      NCCLCHECK(ncclCudaMalloc(&frames, sliceCount * frameCapacity, comm->memManager));
+      NCCLCHECK(ncclCudaMalloc(&frames, slots * frameCapacity, comm->memManager));
       ncclCommPushCudaFree(comm, frames);
       NCCLCHECK(ncclCudaMemcpy(&device->zipRecvFrames, &frames, 1));
     }

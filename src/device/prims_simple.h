@@ -358,8 +358,8 @@ public:
         if (flags & (Recv * RoleWaitRecv | Send * RoleWaitSend)) {
           const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
           if constexpr (Zip) {
-            // Use the send step for Encode/DRE and the receive step for final Copy.
-            if (isSendNotRecv || !Send) fn.fifoStep() = step;
+            // DRE receives and sends at different FIFO positions.
+            fn.fifoStep(isSendNotRecv) = step;
           }
           int spins = 0;
 #ifdef ZIPCCL_STAGE_TIMING

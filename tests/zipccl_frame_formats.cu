@@ -52,7 +52,7 @@ int main() {
   check(cudaFuncSetAttribute(loopback, cudaFuncAttributeMaxDynamicSharedMemorySize, scratch));
   auto* comm = allocate<ncclKernelCommAndChannels>();
   auto* abortFlag = allocate<unsigned>();
-  auto* staging = allocate<uint8_t>(capacity);
+  auto* staging = allocate<uint8_t>(ncclZipFifoSlices * capacity);
   auto* outliers = allocate<uint8_t>(ncclZipFifoSlices * ncclZipOutlierBytes);
   check(cudaMemcpy(&comm->zipSendOutliers, &outliers, sizeof(outliers), cudaMemcpyHostToDevice));
   check(cudaMemcpy(&comm->comm.abortFlag, &abortFlag, sizeof(abortFlag), cudaMemcpyHostToDevice));
