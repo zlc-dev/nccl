@@ -42,6 +42,33 @@ __device__ inline unsigned window(float sigma) {
   return 127 + lo + (erff(256*x) - erff(2*x) > erff(128*x) - erff(x));
 }
 
+// Sends share one queue per FIFO slot. Final local copies keep their static stride.
+template<bool Send, class Full, class Tail>
+__device__ __forceinline__ void forSegments(unsigned n, ncclZipSliceCounters* counter, bool overlap,
+                                            Full processFull, Tail processTail) {
+  const unsigned warp = threadIdx.x / kWarpSize, lane = threadIdx.x % kWarpSize;
+  const unsigned stride = (overlap ? 1 : ncclZipCtasPerChannel) * ncclZipWorkerWarps;
+  unsigned seg = overlap ? warp : warp * ncclZipCtasPerChannel + blockIdx.y;
+  if constexpr (Send) {
+    // While CTA 0 finishes the previous DRC, CTA 1 owns the first stride.
+    // CTA 0 joins the queue even if CTA 1 has already exhausted this slice.
+    if (overlap && blockIdx.y == 0) {
+      unsigned ticket = lane == 0 ? atomicAdd(&counter->nextSegment, 1u) : 0;
+      seg = stride + __shfl_sync(0xffffffffu, ticket, 0);
+    }
+  }
+  const unsigned full = n / kDreValuesPerWarp;
+  // Delay the ticket broadcast so the atomic can overlap segment processing.
+  while (seg < full) {
+    unsigned ticket = seg;
+    if constexpr (Send) ticket = lane == 0 ? atomicAdd(&counter->nextSegment, 1u) : 0;
+    processFull(seg);
+    if constexpr (Send) ticket = __shfl_sync(0xffffffffu, ticket, 0);
+    seg = stride + ticket;
+  }
+  if (seg < FrameLayout(n).segments) processTail(seg);
+}
+
 template<SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
 __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, const uint16_t* local,
                                       unsigned n, unsigned base, unsigned next, ncclZipSliceCounters* counter,
@@ -51,55 +78,33 @@ __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, co
   EncodedOutput dst{};
   if constexpr (DecodesInput<Op>) src = MakeInput(input, layout);
   if constexpr (Op == SegmentOp::ReduceEncode) src.code_mantissa = input;
-  if constexpr (Op != SegmentOp::Copy) {
+  if constexpr (EncodesOutput<Op>) {
     dst = MakeOutput(output, layout);
     dst.outliers = outliers;
   } else dst.code_mantissa = output;
 
-  // All worker warps share one scratch arena, with indices after the segment tiles.
   auto* scratch = static_cast<unsigned char*>(ncclScratchForWarp(0));
-  const unsigned tid = threadIdx.x;
-  const bool solo = overlap && (Op == SegmentOp::Copy || Op == SegmentOp::Encode);
-  const unsigned ctas = solo ? 1 : ncclZipCtasPerChannel;
-  const unsigned stride = ctas * ncclZipWorkerWarps;
-  const unsigned warp = tid / 32, lane = tid % 32;
-  unsigned first = solo ? warp : warp * ncclZipCtasPerChannel + blockIdx.y;
-  if constexpr (Op == SegmentOp::Encode) {
-    // CTA 1 owns the initial stride. CTA 0 joins the running queue after DRC,
-    // even if CTA 1 has already exhausted this slice.
-    if (overlap && blockIdx.y == 0) {
-      unsigned ticket = lane == 0 ? atomicAdd(&counter->nextSegment, 1u) : 0;
-      first = stride + __shfl_sync(0xffffffffu, ticket, 0);
-    }
-  }
-  const unsigned segments = layout.segments;
-  auto* buf = scratch + warp * kSegmentScratchBytes;
+  auto* buf = scratch + (threadIdx.x / kWarpSize) * kSegmentScratchBytes;
   auto* indices = indexScratch();
-  const unsigned full = n / kDreValuesPerWarp;
-  unsigned seg = first;
-  // Delay the ticket broadcast so the atomic can overlap segment processing.
-  while (seg < full) {
-    unsigned ticket = seg;
-    if constexpr (Op != SegmentOp::Copy) {
-      ticket = lane == 0 ? atomicAdd(&counter->nextSegment, 1u) : 0;
-    }
-    const unsigned entry = DecodesInput<Op> ? indices[seg] : 0;
-    ProcessSegment<Op, InputWindow, OutputWindow>(
-        src, base, local, next, dst, seg, entry, buf, &counter->outlierBytes);
-    if constexpr (Op != SegmentOp::Copy) ticket = __shfl_sync(0xffffffffu, ticket, 0);
-    seg = stride + ticket;
-  }
-  if (seg < segments) {
-    const unsigned entry = DecodesInput<Op> ? indices[seg] : 0;
-    ProcessTail<Op>(src, base, local, n, next, dst, seg, entry, buf, &counter->outlierBytes);
-  }
+  // Only the final copy and the next chunk's first send can overlap.
+  constexpr bool canOverlap = Op == SegmentOp::Copy || Op == SegmentOp::Encode;
+  forSegments<Op != SegmentOp::Copy>(n, counter, canOverlap && overlap,
+      [&](unsigned seg) {
+        const unsigned entry = DecodesInput<Op> ? indices[seg] : 0;
+        ProcessSegment<Op, InputWindow, OutputWindow>(
+            src, base, local, next, dst, seg, entry, buf, &counter->outlierBytes);
+      },
+      [&](unsigned seg) {
+        const unsigned entry = DecodesInput<Op> ? indices[seg] : 0;
+        ProcessTail<Op>(src, base, local, n, next, dst, seg, entry, buf, &counter->outlierBytes);
+      });
 }
 
 template<SegmentOp Op, WindowParity InputWindow>
 __device__ __forceinline__ void dispatchWindow(const uint8_t* input, uint8_t* output, const uint16_t* local,
                                          unsigned n, unsigned base, unsigned next, ncclZipSliceCounters* counter,
                                          uint8_t* outliers, bool overlap) {
-  if constexpr (Op != SegmentOp::Copy) {
+  if constexpr (EncodesOutput<Op>) {
     if (next >= 128) return transform<Op, InputWindow, WindowRange::High>(input, output, local, n, base, next, counter, outliers, overlap);
     if (next > 121) return transform<Op, InputWindow, WindowRange::Cross>(input, output, local, n, base, next, counter, outliers, overlap);
   }
@@ -126,16 +131,30 @@ __device__ __forceinline__ void copyOutliers(int tid, uint8_t* dst, const uint8_
 }
 
 // The BF16 rank stride and slice boundaries are multiples of eight values.
-template<bool Reduce>
-__device__ __forceinline__ void rawTransfer(int tid, const uint8_t* input, const uint16_t* local,
-                                            uint8_t* output, unsigned n, bool solo) {
-  constexpr unsigned workers = ncclZipWorkerWarps * kWarpSize;
-  const unsigned stride = solo ? workers : workers * ncclZipCtasPerChannel;
-  for (unsigned i = blockIdx.y * workers + tid; i < n / 8; i += stride) {
-    uint4 v = reinterpret_cast<const uint4*>(local)[i];
-    if constexpr (Reduce) v = ZipCCLAddVector(reinterpret_cast<const uint4*>(input)[i], v);
-    reinterpret_cast<uint4*>(output)[i] = v;
-  }
+template<bool Reduce, bool Send>
+__device__ __forceinline__ void rawTransfer(const uint8_t* input, const uint16_t* local, uint8_t* output,
+                                            unsigned n, ncclZipSliceCounters* counter, bool overlap) {
+  constexpr unsigned vectors = kDreValuesPerWarp / 8;
+  const unsigned lane = threadIdx.x % kWarpSize;
+  const auto* a = reinterpret_cast<const uint4*>(input);
+  const auto* b = reinterpret_cast<const uint4*>(local);
+  auto* dst = reinterpret_cast<uint4*>(output);
+  auto load = [&](unsigned i) {
+    if constexpr (Reduce) return ZipCCLAddVector(a[i], b[i]);
+    else return b[i];
+  };
+  forSegments<Send>(n, counter, overlap,
+      [&](unsigned seg) {
+        const unsigned first = seg * vectors + lane;
+        uint4 values[vectors / kWarpSize];
+#pragma unroll
+        for (unsigned k = 0; k < vectors / kWarpSize; ++k) values[k] = load(first + k * kWarpSize);
+#pragma unroll
+        for (unsigned k = 0; k < vectors / kWarpSize; ++k) dst[first + k * kWarpSize] = values[k];
+      },
+      [&](unsigned seg) {
+        for (unsigned i = seg * vectors + lane; i < n / 8; i += kWarpSize) dst[i] = load(i);
+      });
 }
 
 template<SegmentOp Op, class P>
@@ -175,12 +194,15 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
   if (decode) {
     p.syncCodecWorkers();
     if (encode) dispatch<SegmentOp::Dre>(input, output, local, n, base, next, counter, outliers, false);
-    else dispatch<SegmentOp::Copy>(input, output, local, n, base, 0, counter, nullptr, overlap);
+    else {
+      constexpr auto mode = send ? SegmentOp::CopySend : SegmentOp::Copy;
+      dispatch<mode>(input, output, local, n, base, 0, counter, nullptr, overlap);
+    }
   } else if (encode) {
     constexpr auto mode = recv ? SegmentOp::ReduceEncode : SegmentOp::Encode;
     dispatch<mode>(input, output, local, n, 0, next, counter, outliers, overlap);
   } else {
-    rawTransfer<recv>(tid, input, local, output, n, !send && overlap);
+    rawTransfer<recv, send>(input, local, output, n, counter, overlap);
   }
   // A solo DRC needs only the normal Simple barrier before posting head.
   if (!send && overlap) return 0;
@@ -193,6 +215,7 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
       if (tid != 0) return 0;
       const unsigned bytes = sizeof(RingFrameHeader) + n * sizeof(uint16_t);
       *dst = {n, contributors, 0, 1, sigma, bytes};
+      counter->nextSegment = 0;
       return bytes;
     }
     __shared__ unsigned used;

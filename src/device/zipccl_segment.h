@@ -4,10 +4,13 @@
 
 namespace zipccl {
 namespace device {
-enum class SegmentOp { Encode, Dre, Copy, ReduceEncode };
+enum class SegmentOp { Encode, Dre, Copy, ReduceEncode, CopySend };
 
 template<SegmentOp Op>
-constexpr bool DecodesInput = Op == SegmentOp::Dre || Op == SegmentOp::Copy;
+constexpr bool EncodesOutput = Op != SegmentOp::Copy && Op != SegmentOp::CopySend;
+
+template<SegmentOp Op>
+constexpr bool DecodesInput = Op == SegmentOp::Dre || Op == SegmentOp::Copy || Op == SegmentOp::CopySend;
 
 struct EncodedInput {
     const std::uint8_t* code_mantissa;
@@ -139,6 +142,21 @@ __device__ __forceinline__ uint4 ZipCCLReadB(const unsigned char* shared, unsign
     return v;
 }
 
+// Each lane replaces exactly the four B vectors it consumed. After the
+// transpose, each warp store covers 512 consecutive bytes of the peer FIFO.
+__device__ __forceinline__ void ZipCCLSendSums(uint4* dst, unsigned char* shared, const uint4 (&sums)[4]) {
+    const unsigned lane = threadIdx.x % 32;
+    auto* tile = reinterpret_cast<uint4*>(shared + 2048);
+#pragma unroll
+    for (unsigned k = 0; k < 4; ++k) tile[ZipCCLTileIndex(lane * 4 + k)] = sums[k];
+    __syncwarp();
+#pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        const unsigned i = lane + k * 32;
+        dst[i] = tile[ZipCCLTileIndex(i)];
+    }
+}
+
 __device__ __forceinline__ void ZipCCLPrefetch(EncodedInput src, unsigned char* shared, unsigned begin,
                                                unsigned length) {
     for (unsigned i = (threadIdx.x % 32) * 4; i < length; i += 128) {
@@ -192,9 +210,9 @@ __device__ __forceinline__ unsigned Split821Word(EncodedInput src, unsigned base
     if (idx < n) {
         if constexpr (Op == SegmentOp::Encode) bits = raw[idx];
         else bits = ZipCCLAddPair(bits, raw[idx]) & 65535u;
-        if constexpr (Op == SegmentOp::Copy) decoded[idx] = bits;
+        if constexpr (!EncodesOutput<Op>) decoded[idx] = bits;
     }
-    if constexpr (Op != SegmentOp::Copy) {
+    if constexpr (EncodesOutput<Op>) {
         const unsigned e = bits >> 7 & 255;
         const unsigned code = idx < n && e - next < 7 ? e - next + 1 : 0;
         if (idx < n) dst.code_mantissa[mantissa] = (bits & 127) | (code << 7);
@@ -237,7 +255,7 @@ __device__ __forceinline__ void ProcessTail(EncodedInput src, unsigned base, con
     unsigned read = entry >> 11, written = 0;
     for (unsigned w = seg * 32; w * 32 < n; ++w)
         written += Split821Word<Op>(src, base, b, n, next, dst, dense, w, firstBytes, read, shared + written);
-    if constexpr (Op != SegmentOp::Copy) {
+    if constexpr (EncodesOutput<Op>) {
         const unsigned bytes = SegmentStorageBytes(written);
         const unsigned prior = ReserveSegment(state, bytes);
         auto* slot = FinishSegment(dst, seg, bytes, prior);
@@ -325,7 +343,7 @@ __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, 
             x = ZipCCLAddPair(a0, x);
             y = ZipCCLAddPair(a1, y);
         }
-        if constexpr (Op == SegmentOp::Copy) {
+        if constexpr (!EncodesOutput<Op>) {
             if (j & 1) {
                 sums[j / 2].z = x;
                 sums[j / 2].w = y;
@@ -363,10 +381,14 @@ __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, 
         out_d[j / 4] |= ((c >> 1) & 0x03030303u) << (2 * (j & 3));
         reinterpret_cast<unsigned*>(&out_low[j / 4])[j & 3] = normal_low;
     }
-    if constexpr (Op == SegmentOp::Copy) {
-        auto* out = reinterpret_cast<uint4*>(dst.code_mantissa) + word * 4;
+    if constexpr (!EncodesOutput<Op>) {
+        auto* out = reinterpret_cast<uint4*>(dst.code_mantissa);
+        if constexpr (Op == SegmentOp::CopySend) {
+            ZipCCLSendSums(out + seg * 128, shared, sums);
+        } else {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) out[i] = sums[i];
+            for (int i = 0; i < 4; ++i) out[word * 4 + i] = sums[i];
+        }
         __syncwarp();
         return;
     }
