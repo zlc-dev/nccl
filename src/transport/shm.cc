@@ -10,7 +10,6 @@
 #include "shm.h"
 #include "transport.h"
 #include "compiler.h"
-#include "zipccl_p2p.h"
 
 #define SHM_PATH_MAX 128
 #define SHM_HANDLE_TYPE ncclCuMemHandleType
@@ -194,7 +193,6 @@ static ncclResult_t shmRecvConnect(struct ncclComm* comm, struct ncclConnect* co
   recv->conn.head = &resources->devRemHostMem->head;
   recv->conn.tail = &resources->devHostMem->tail;
   recv->conn.stepSize = ncclConnBuffSize(recv->connIndex, NCCL_PROTO_SIMPLE, comm->buffSizes[NCCL_PROTO_SIMPLE]) / NCCL_STEPS;
-  if (recv->connIndex == NCCL_CONN_ZIPCCL) recv->conn.flags |= ncclZipStageRecv;
 
   // We must assign the proxyConn's proxyProgress property for proper checking at enqueue-time
   recv->proxyConn.proxyProgress = shmTransport.recv.proxyProgress;

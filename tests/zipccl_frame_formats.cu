@@ -6,7 +6,6 @@
 
 __shared__ ncclShmemData ncclShmem;
 using namespace zipccl::device;
-constexpr int capacity = ncclZipStepBytes * REDUCESCATTER_SLICESTEPS;
 constexpr int chunk = ncclZipRawSliceBytes * ncclZipSlicesPerChunk / 2;
 constexpr int scratch = RingDreScratchBytes(ncclZipWorkerWarps);
 
@@ -52,16 +51,14 @@ int main() {
   check(cudaFuncSetAttribute(loopback, cudaFuncAttributeMaxDynamicSharedMemorySize, scratch));
   auto* comm = allocate<ncclKernelCommAndChannels>();
   auto* abortFlag = allocate<unsigned>();
-  auto* staging = ncclZipEnableRecvStage ? allocate<uint8_t>(ncclZipFifoSlices * capacity) : nullptr;
   auto* outliers = allocate<uint8_t>(ncclZipFifoSlices * ncclZipOutlierBytes);
   check(cudaMemcpy(&comm->zipSendOutliers, &outliers, sizeof(outliers), cudaMemcpyHostToDevice));
   check(cudaMemcpy(&comm->comm.abortFlag, &abortFlag, sizeof(abortFlag), cudaMemcpyHostToDevice));
-  check(cudaMemcpy(&comm->zipRecvFrames, &staging, sizeof(staging), cudaMemcpyHostToDevice));
   auto* peer = allocate<ncclDevChannelPeer>();
   auto** peers = allocate<ncclDevChannelPeer*>();
   check(cudaMemcpy(peers, &peer, sizeof(peer), cudaMemcpyHostToDevice));
   auto* progress = allocate<uint64_t>(2);
-  auto* input = allocate<uint16_t>(3*chunk + 7);
+  auto* input = allocate<uint16_t>(3*chunk);
   auto* output = allocate<uint16_t>(3*chunk + 16);
   auto* sigma = allocate<float>();
   std::vector<uint16_t> x(3*chunk), y(3*chunk);
@@ -77,18 +74,13 @@ int main() {
   ncclDevWorkColl work{};
   work.zipSigma = sigma;
   uint64_t expected = 0;
-  for (bool staged : {false, true}) {
-    send.buffs[NCCL_PROTO_SIMPLE] = staged ? host : local;
+  for (bool hostFifo : {false, true}) {
+    send.buffs[NCCL_PROTO_SIMPLE] = hostFifo ? host : local;
     recv = send;
-    if (staged) recv.flags |= ncclZipStageRecv;
     check(cudaMemcpy(peer, &links, sizeof(links), cudaMemcpyHostToDevice));
-    struct Case { int elements, offset; };
-    constexpr Case cases[] = {{1, 0}, {31, 0}, {1025, 0}, {8195, 0}, {chunk-1, 0}, {chunk, 0},
-                              {4096, 0}, {4096, 1}, {4096, 2}, {4096, 3}, {4096, 4}, {4096, 5},
-                              {4096, 6}, {4096, 7}, {chunk, 7}};
-    for (auto [n, offset] : cases) {
-      work.sendbuff = input + offset;
-      auto* result = output + 8 + ((offset * 5) & 7);
+    for (int n : {8, 16, 24, 32, 88, 96, 104, 120, 2040, 2048, 2056, 4096, 8192+24, chunk-8, chunk}) {
+      work.sendbuff = input;
+      auto* result = output + 8;
       work.recvbuff = result;
       for (float s : {1.f, 0.f, .02f, 256.f}) {
         for (int i = 0; i < 3*n; ++i) {
@@ -119,8 +111,8 @@ int main() {
             a = __float2bfloat16(float(a) + float(__ushort_as_bfloat16(x[i+j*n])));
           for (int k = 0; k < 3; ++k) {
             if (__bfloat16_as_ushort(a) != y[k*n+i]) {
-              fprintf(stderr, "staged=%d n=%d sigma=%g chunk=%d index=%d expected=%04x actual=%04x\n",
-                      staged, n, s, k, i, __bfloat16_as_ushort(a), y[k*n+i]);
+              fprintf(stderr, "hostFifo=%d n=%d sigma=%g chunk=%d index=%d expected=%04x actual=%04x\n",
+                      hostFifo, n, s, k, i, __bfloat16_as_ushort(a), y[k*n+i]);
               return 3;
             }
           }
@@ -129,8 +121,7 @@ int main() {
     }
   }
   check(cudaFreeHost(host));
-  for (void* p : std::vector<void*>{comm, abortFlag, staging, outliers, peer, peers, progress, input, output, sigma, local})
+  for (void* p : std::vector<void*>{comm, abortFlag, outliers, peer, peers, progress, input, output, sigma, local})
     check(cudaFree(p));
-  printf("PASS: paired CTAs, two Simple slices, local/host FIFO wraparound, BF16 Encode/DRE/Copy, stage=%d\n",
-         int(ncclZipEnableRecvStage));
+  puts("PASS: paired CTAs, two Simple slices, local/host FIFO wraparound, BF16 Encode/DRE/Copy");
 }

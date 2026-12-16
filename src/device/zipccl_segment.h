@@ -65,8 +65,8 @@ __device__ inline EncodedOutput MakeOutput(std::uint8_t* data, const Layout& lay
             reinterpret_cast<std::uint32_t*>(data + layout.segment_indices), data + layout.outliers};
 }
 
-// Each 32-value word stores C0:mantissa bytes, two C2:C1 words and one
-// sign word. Each segment orders literals by sign bit.
+// Each segment stores all first 16-byte C0:mantissa halves before all second
+// halves. The two C2:C1 words and sign word stay together per 32 values.
 __device__ __forceinline__ int ZipCCLIndex(int bit) { return (7 - (bit & 7)) * 4 + bit / 8; }
 
 // Lane-local exponent tile: eight rows of 32 words, four exponents per word.
@@ -92,20 +92,22 @@ __device__ __forceinline__ unsigned ZipCCLTileIndex(unsigned i) {
 
 __device__ __forceinline__ void ZipCCLPrefetchB(const uint16_t* b, unsigned seg, unsigned char* shared) {
     const unsigned lane = threadIdx.x % 32;
-    b += seg * 1024;
-    auto* tile = reinterpret_cast<uint4*>(shared + 2048);
+    // The swizzle only uses the low five bits. Both streams stride by 512 bytes.
+    b += seg * 1024 + lane * 8;
+    auto* tile = reinterpret_cast<uint4*>(shared + 2048) + ZipCCLTileIndex(lane);
 #pragma unroll
     for (unsigned k = 0; k < 4; ++k) {
-        const unsigned i = lane + 32 * k;
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
-                     "r"(unsigned(__cvta_generic_to_shared(tile + ZipCCLTileIndex(i)))),
-                     "l"(b + 8 * i) : "memory");
+                     "r"(unsigned(__cvta_generic_to_shared(tile + 32 * k))),
+                     "l"(b + 256 * k) : "memory");
     }
 }
 
 __device__ __forceinline__ uint4 ZipCCLReadB(const unsigned char* shared, unsigned k) {
+    // For k < 4, TileIndex(4*lane + k) = TileIndex(4*lane) ^ k.
     const auto* tile = reinterpret_cast<const uint4*>(shared + 2048);
-    const auto* src = tile + ZipCCLTileIndex((threadIdx.x % 32) * 4 + k);
+    const unsigned base = ZipCCLTileIndex((threadIdx.x % 32) * 4);
+    const auto* src = tile + (base ^ k);
     // The swizzle covers 32 banks per eight lanes. Two LDS.64s would each use half.
     uint4 v;
     asm volatile("ld.volatile.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -143,14 +145,15 @@ enum class WindowRange { Low, Cross, High };
 template<SegmentOp Op>
 __device__ __forceinline__ unsigned Split821Word(EncodedInput src, unsigned base,
         const std::uint16_t* raw, std::size_t n, unsigned next, EncodedOutput dst,
-        std::uint16_t* decoded, std::size_t word, unsigned& read, unsigned char* slot) {
+        std::uint16_t* decoded, unsigned word, unsigned firstBytes, unsigned& read, unsigned char* slot) {
     const int lane = threadIdx.x % 32;
     const int i = ZipCCLIndex(lane);
     const auto idx = word * 32 + i;
+    const unsigned mantissa = (word / 32) * 1024 + (word % 32) * 16 + (i & 15) + (i < 16 ? 0 : firstBytes);
     const int shift = (i & 3) * 8 + ((i / 4) & 3) * 2;
     unsigned bits = 0;
     if constexpr (Op == SegmentOp::Dre || Op == SegmentOp::Copy) {
-        const unsigned lo = idx < n ? src.code_mantissa[idx] : 0;
+        const unsigned lo = idx < n ? src.code_mantissa[mantissa] : 0;
         const uint2 pair = src.codes_2bit[word];
         const unsigned packed = i < 16 ? pair.x : pair.y;
         const unsigned code = ((packed >> shift & 3) << 1) | (lo >> 7);
@@ -169,7 +172,7 @@ __device__ __forceinline__ unsigned Split821Word(EncodedInput src, unsigned base
     if constexpr (Op != SegmentOp::Copy) {
         const unsigned e = bits >> 7 & 255;
         const unsigned code = idx < n && e - next < 7 ? e - next + 1 : 0;
-        if (idx < n) dst.code_mantissa[idx] = (bits & 127) | (code << 7);
+        if (idx < n) dst.code_mantissa[mantissa] = (bits & 127) | (code << 7);
         const unsigned signs = __ballot_sync(0xffffffffu, bits >> 15);
         const unsigned d = (code >> 1) << shift;
         unsigned a = i < 16 ? d : 0, b = i < 16 ? 0 : d;
@@ -198,45 +201,36 @@ __device__ __forceinline__ uint8_t* FinishSegment(EncodedOutput dst, unsigned se
     return dst.outliers + __shfl_sync(0xffffffffu, prior, 31);
 }
 
-// Exchange B[i] with A[i+4] so each group of eight lanes stores 128 contiguous
-// bytes per instruction while keeping A[i], B[i] adjacent in the frame.
-__device__ __forceinline__ void StoreMantissa(uint8_t* dst, unsigned word, uint4 a, uint4 b) {
-    const bool upper = word & 4u;
-    const uint4 send = upper ? a : b;
-    const uint4 recv = make_uint4(__shfl_xor_sync(0xffffffffu, send.x, 4),
-                                  __shfl_xor_sync(0xffffffffu, send.y, 4),
-                                  __shfl_xor_sync(0xffffffffu, send.z, 4),
-                                  __shfl_xor_sync(0xffffffffu, send.w, 4));
-    auto* out = reinterpret_cast<uint4*>(dst) + (word & ~4u) * 2 + unsigned(upper);
-    out[0] = upper ? recv : a;
-    out[8] = upper ? b : recv;
-}
-
-template<bool Full, SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
-__device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, const uint16_t* b,
+template<SegmentOp Op>
+__device__ __forceinline__ void ProcessTail(EncodedInput src, unsigned base, const uint16_t* b,
         unsigned n, unsigned next, EncodedOutput dst, unsigned seg, unsigned entry,
         unsigned char* shared, unsigned* state) {
     const unsigned lane = threadIdx.x % 32;
-    const unsigned begin = entry >> 11;
-    if constexpr (!Full) {
-        auto* dense = reinterpret_cast<uint16_t*>(dst.code_mantissa);
-        unsigned read = begin, written = 0;
-        for (unsigned w = seg * 32; w < seg * 32 + 32 && w * 32 < n; ++w)
-            written += Split821Word<Op>(src, base, b, n, next, dst, dense, w, read, shared + written);
-        if constexpr (Op != SegmentOp::Copy) {
-            const unsigned bytes = SegmentStorageBytes(written);
-            const unsigned prior = ReserveSegment(state, bytes);
-            auto* slot = FinishSegment(dst, seg, bytes, prior);
-            __syncwarp();
-            for (unsigned i = lane; i < written; i += 32) slot[i] = shared[i];
-            __syncwarp();
-        }
-        return;
+    auto* dense = reinterpret_cast<uint16_t*>(dst.code_mantissa);
+    const unsigned tail = n - seg * kDreValuesPerWarp;
+    const unsigned firstBytes = (tail / 32) * 16 + min(tail % 32, 16u);
+    unsigned read = entry >> 11, written = 0;
+    for (unsigned w = seg * 32; w * 32 < n; ++w)
+        written += Split821Word<Op>(src, base, b, n, next, dst, dense, w, firstBytes, read, shared + written);
+    if constexpr (Op != SegmentOp::Copy) {
+        const unsigned bytes = SegmentStorageBytes(written);
+        const unsigned prior = ReserveSegment(state, bytes);
+        auto* slot = FinishSegment(dst, seg, bytes, prior);
+        __syncwarp();
+        for (unsigned i = lane; i < written; i += 32) slot[i] = shared[i];
+        __syncwarp();
     }
+}
+
+template<SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
+__device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, const uint16_t* b,
+        unsigned next, EncodedOutput dst, unsigned seg, unsigned entry,
+        unsigned char* shared, unsigned* state) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned begin = entry >> 11;
     constexpr unsigned msb = 0x80808080u, ones = 0x01010101u;
     const unsigned word = seg * 32 + lane;
     const unsigned bytes = entry & 2047u;
-    const auto* lhs = reinterpret_cast<const uint4*>(src.code_mantissa);
     uint4 lows[2];
     unsigned signs = 0;
     uint4 operands[4];
@@ -255,8 +249,9 @@ __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, 
     const unsigned origin_lo = (origin & 1u) * msb;
     unsigned mask = 0;
     if constexpr (Op != SegmentOp::Encode) {
-        lows[0] = lhs[word * 2];
-        lows[1] = lhs[word * 2 + 1];
+        const auto* lhs = reinterpret_cast<const uint4*>(src.code_mantissa) + seg * 64 + lane;
+        lows[0] = lhs[0];
+        lows[1] = lhs[32];
         const uint2 packed = src.codes_2bit[word];
         ZipCCLPrefetch(src, shared, begin, bytes);
 #pragma unroll
@@ -347,7 +342,9 @@ __device__ __forceinline__ void ProcessSegment(EncodedInput src, unsigned base, 
         return;
     }
     // Release fixed-stream results before reserving variable-length outlier storage.
-    StoreMantissa(dst.code_mantissa, word, out_low[0], out_low[1]);
+    auto* mantissa = reinterpret_cast<uint4*>(dst.code_mantissa) + seg * 64 + lane;
+    mantissa[0] = out_low[0];
+    mantissa[32] = out_low[1];
     dst.codes_2bit[word] = make_uint2(out_d[0], out_d[1]);
     dst.signs[word] = out_sign;
     const unsigned size = __popc(exceptions);

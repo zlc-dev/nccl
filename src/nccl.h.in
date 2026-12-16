@@ -628,6 +628,8 @@ ncclResult_t pncclReduceScatter(const void* sendbuff, void* recvbuff,
  * in stream order, and the storage and value must remain valid until completion.
  * No input statistics are collected. Negative or
  * non-finite values are treated as zero. sendbuff must reside on this rank's GPU.
+ * The compressed path requires 16-byte aligned sendbuff and recvbuff and a
+ * recvcount divisible by 8. Small calls routed to native ReduceScatter are exempt.
  */
 ncclResult_t  ncclZipCCLReduceScatter(const void* sendbuff, void* recvbuff,
     size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,

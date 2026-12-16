@@ -240,13 +240,8 @@ struct ncclZipSliceCounters {
   unsigned nextSegment;
   unsigned outlierBytes;
 };
-struct ncclZipStageProgress {
-  uint64_t ownerStep, indexStep;
-  unsigned readyBytes;
-};
 struct alignas(16) ncclZipChannelState {
   uint64_t sendDone, recvDone;
-  ncclZipStageProgress stage[ncclZipFifoSlices];
   ncclZipSliceCounters reservations[ncclZipFifoSlices];
 };
 #define NCCL_MAX_CONNS 3
@@ -537,7 +532,6 @@ struct alignas(16) ncclKernelCommAndChannels {
   struct ncclDevChannel channels[MAXCHANNELS];
   ncclZipChannelState zipState[MAXCHANNELS];
   uint8_t* zipSendOutliers; // One local buffer per channel and send FIFO slot.
-  uint8_t* zipRecvFrames; // One local frame per channel and receive FIFO slot.
   unsigned zipCompletedCtas[MAXCHANNELS];
 };
 

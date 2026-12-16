@@ -5,7 +5,6 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
-#include "zipccl_p2p.h"
 #include "checks.h"
 #include "comm.h"
 #include "graph.h"
@@ -488,7 +487,6 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   info->read = useRead;
   // For CollNet, use write for scatter-reduce (conn 1), read for broadcast-gather (conn 0)
   if ((graph && connIndex == 1) || connIndex == NCCL_CONN_ZIPCCL) info->read = 0;
-  if (connIndex == NCCL_CONN_ZIPCCL && intermediateRank >= 0) recv->conn.flags |= ncclZipStageRecv;
 
   int recvSize = sizeof(struct ncclRecvMem);
   // For P2P Read the SIMPLE buffer is tagged on the end of the ncclSendMem structure

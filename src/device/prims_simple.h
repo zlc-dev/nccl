@@ -5,7 +5,6 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
-#include "zipccl_p2p.h"
 #include "network/unpack/unpack.h"
 #include <cassert>
 #ifdef ZIPCCL_STAGE_TIMING
@@ -318,11 +317,6 @@ public:
   __device__ __forceinline__ void syncCodecWorkers() {
     subBarrier();
   }
-  __device__ bool zipStageRecv() const {
-    if constexpr (!ncclZipEnableRecvStage) return false;
-    int prev = ncclShmem.channel.ring.prev;
-    return ncclShmem.channel.peers[prev]->recv[NCCL_CONN_ZIPCCL].flags & ncclZipStageRecv;
-  }
   // CTA 0 consumes both DRC slices and posts head. The follower only needs
   // to advance its private receive cursor before the next DRE.
   __device__ void zipSkipRecvChunk() {
@@ -359,8 +353,8 @@ public:
         if (flags & (Recv * RoleWaitRecv | Send * RoleWaitSend)) {
           const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
           if constexpr (Zip) {
-            // DRE receives and sends at different FIFO positions.
-            fn.fifoStep(isSendNotRecv) = step;
+            // DRE tracks the send slot; only final Copy needs the receive step.
+            if (isSendNotRecv || !Send) fn.fifoStep() = step;
           }
           int spins = 0;
 #ifdef ZIPCCL_STAGE_TIMING

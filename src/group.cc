@@ -6,7 +6,6 @@
  *************************************************************************/
 
 #include "group.h"
-#include "zipccl_p2p.h"
 #include "debug.h"
 #include "enqueue.h"
 #include "enqueue/task_sched.h"
@@ -288,29 +287,6 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
     NCCLCHECK(ncclCudaMalloc(&outliers, slots * ncclZipOutlierBytes, comm->memManager));
     ncclCommPushCudaFree(comm, outliers);
     NCCLCHECK(ncclCudaMemcpy(&device->zipSendOutliers, &outliers, 1));
-    bool stageRecv = false;
-    for (int c = 0; c < comm->nChannels; ++c) {
-      const auto& channel = comm->channels[c];
-      const auto& recv = channel.peers[channel.ring.prev]->recv[NCCL_CONN_ZIPCCL];
-      const bool staged = ncclZipEnableRecvStage && (recv.conn.flags & ncclZipStageRecv) != 0;
-      stageRecv |= staged;
-      const char* transport = "unknown";
-      for (int t = 0; t < NTRANSPORTS; ++t) {
-        if (recv.transportComm == &ncclTransports[t]->recv) {
-          transport = ncclTransports[t]->name;
-          break;
-        }
-      }
-      INFO(NCCL_INIT, "ZipCCL recv channel=%d %d -> %d transport=%s stage=%d", c, channel.ring.prev,
-           comm->rank, transport, int(staged));
-    }
-    if (stageRecv) {
-      constexpr size_t frameCapacity = ncclZipStepBytes * REDUCESCATTER_SLICESTEPS;
-      uint8_t* frames;
-      NCCLCHECK(ncclCudaMalloc(&frames, slots * frameCapacity, comm->memManager));
-      ncclCommPushCudaFree(comm, frames);
-      NCCLCHECK(ncclCudaMemcpy(&device->zipRecvFrames, &frames, 1));
-    }
     comm->zipRingConnected = true;
   }
   return ncclSuccess;

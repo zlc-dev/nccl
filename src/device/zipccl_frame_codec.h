@@ -1,8 +1,6 @@
 #pragma once
 #include <cuda/atomic>
-#include <type_traits>
 #include "zipccl_segment.h"
-#include "zipccl_stage.h"
 
 namespace ncclZipRing {
 using namespace zipccl::device;
@@ -42,10 +40,10 @@ __device__ inline unsigned window(float sigma) {
   return 127 + lo + (erff(256*x) - erff(2*x) > erff(128*x) - erff(x));
 }
 
-template<SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow, bool Staged>
+template<SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
 __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, const uint16_t* local,
                                       unsigned n, unsigned base, unsigned next, ncclZipSliceCounters* counter,
-                                      uint8_t* outliers, bool overlap, RecvStage stage) {
+                                      uint8_t* outliers, bool overlap) {
   const auto layout = FrameLayout(n);
   EncodedInput src{};
   EncodedOutput dst{};
@@ -74,58 +72,35 @@ __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, co
   const unsigned segments = layout.segments;
   auto* buf = scratch + warp * kSegmentScratchBytes;
   auto* indices = indexScratch();
-  // Staged warps read indices from the local frame. Reuse their index scratch
-  // for the transfer descriptor instead of carrying it across the DRE loop.
-  static_assert(sizeof(RecvStage) <= kIndicesPerWarp * sizeof(unsigned));
-  auto* descriptor = reinterpret_cast<RecvStage*>(indices + warp * kIndicesPerWarp);
-  if constexpr (Staged) {
-    if (lane == 0) *descriptor = stage;
-    __syncwarp();
-  }
-  if constexpr (Op == SegmentOp::Copy && !Staged) {
-    indices += warp * kIndicesPerWarp;
-    unsigned index = first + lane * stride;
-    if (index < segments) indices[lane] = src.segment_indices[index];
-    __syncwarp();
-  }
-  const bool aligned = !(reinterpret_cast<uintptr_t>(local) & 15) &&
-      (Op != SegmentOp::Copy || !(reinterpret_cast<uintptr_t>(output) & 15));
-  const unsigned full = aligned ? n / kDreValuesPerWarp : 0;
-  unsigned seg = first, r = 0, available = ~0u;
+  const unsigned full = n / kDreValuesPerWarp;
+  unsigned seg = first;
   // Delay the ticket broadcast so the atomic can overlap segment processing.
-  auto process = [&](auto isFull) {
+  while (seg < full) {
     unsigned ticket = seg;
     if constexpr (Op != SegmentOp::Copy) {
       ticket = lane == 0 ? atomicAdd(&counter->nextSegment, 1u) : 0;
     }
-    unsigned entry = 0;
-    if constexpr (Staged) {
-      descriptor->copyFixed(layout, seg, n);
-      if (!descriptor->waitEntry(src.segment_indices, seg, entry, available)) {
-        seg = segments;
-        return;
-      }
-    } else if constexpr (Op != SegmentOp::Encode) {
-      entry = indices[Op == SegmentOp::Copy ? r : seg];
-    }
-    ProcessSegment<decltype(isFull)::value, Op, InputWindow, OutputWindow>(
-        src, base, local, n, next, dst, seg, entry, buf, &counter->outlierBytes);
+    const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[seg];
+    ProcessSegment<Op, InputWindow, OutputWindow>(
+        src, base, local, next, dst, seg, entry, buf, &counter->outlierBytes);
     if constexpr (Op != SegmentOp::Copy) ticket = __shfl_sync(0xffffffffu, ticket, 0);
     seg = stride + ticket;
-  };
-  for (; seg < full; ++r) process(std::true_type{});
-  for (; seg < segments; ++r) process(std::false_type{});
+  }
+  if (seg < segments) {
+    const unsigned entry = Op == SegmentOp::Encode ? 0 : indices[seg];
+    ProcessTail<Op>(src, base, local, n, next, dst, seg, entry, buf, &counter->outlierBytes);
+  }
 }
 
-template<SegmentOp Op, bool Staged, WindowParity InputWindow>
+template<SegmentOp Op, WindowParity InputWindow>
 __device__ __forceinline__ void dispatch(const uint8_t* input, uint8_t* output, const uint16_t* local,
                                          unsigned n, unsigned base, unsigned next, ncclZipSliceCounters* counter,
-                                         uint8_t* outliers, bool overlap, RecvStage stage) {
+                                         uint8_t* outliers, bool overlap) {
   if constexpr (Op != SegmentOp::Copy) {
-    if (next >= 128) return transform<Op, InputWindow, WindowRange::High, Staged>(input, output, local, n, base, next, counter, outliers, overlap, stage);
-    if (next > 121) return transform<Op, InputWindow, WindowRange::Cross, Staged>(input, output, local, n, base, next, counter, outliers, overlap, stage);
+    if (next >= 128) return transform<Op, InputWindow, WindowRange::High>(input, output, local, n, base, next, counter, outliers, overlap);
+    if (next > 121) return transform<Op, InputWindow, WindowRange::Cross>(input, output, local, n, base, next, counter, outliers, overlap);
   }
-  transform<Op, InputWindow, WindowRange::Low, Staged>(input, output, local, n, base, next, counter, outliers, overlap, stage);
+  transform<Op, InputWindow, WindowRange::Low>(input, output, local, n, base, next, counter, outliers, overlap);
 }
 
 __device__ __forceinline__ void copyOutliers(int tid, uint8_t* dst, const uint8_t* src, unsigned bytes) {
@@ -140,8 +115,7 @@ __device__ __forceinline__ void copyOutliers(int tid, uint8_t* dst, const uint8_
 template<SegmentOp Op, class P>
 __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float* suppliedSigma,
                    const RingFrameHeader* src, RingFrameHeader* dst, uint16_t* dense,
-                   ncclZipChannelState& state, uint64_t step, uint8_t* outliers, uint8_t* staging, uint64_t recvStep,
-                   bool overlap) {
+                   ncclZipChannelState& state, uint64_t step, uint8_t* outliers, bool overlap) {
   constexpr bool decode = Op != SegmentOp::Encode, encode = Op != SegmentOp::Copy;
   const bool leader = blockIdx.y == 0 && tid == 0;
   if (ncclShmem.aborted) return 0;
@@ -150,7 +124,7 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
   const unsigned slot = (step % NCCL_STEPS) / stepsPerSlice;
   auto* counter = &state.reservations[slot];
   if constexpr (encode) outliers += slot * ncclZipOutlierBytes;
-  if (Op == SegmentOp::Dre && !staging) {
+  if constexpr (decode) {
     const auto layout = FrameLayout(n);
     if (tid < layout.segments) indexScratch()[tid] = MakeInput(input, layout).segment_indices[tid];
   }
@@ -170,20 +144,9 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
     }
     next = __shfl_sync(0xffffffffu, next, 0);
   }
-  auto launch = [&](auto staged, RecvStage stage) {
-    constexpr bool useStage = decltype(staged)::value;
-    if (base & 1) dispatch<Op, useStage, WindowParity::Odd>(input, output, local, n, base, next, counter, outliers, overlap, stage);
-    else dispatch<Op, useStage, WindowParity::Even>(input, output, local, n, base, next, counter, outliers, overlap, stage);
-  };
-  if (decode && staging) {
-    RecvStage stage{input, staging, &state.stage[(recvStep % NCCL_STEPS) / stepsPerSlice], recvStep + stepsPerSlice};
-    if (tid < 32) stage.publishTail(FrameLayout(n), src->frameBytes);
-    input = staging;
-    launch(std::true_type{}, stage);
-  } else {
-    if constexpr (Op == SegmentOp::Dre) p.syncCodecWorkers();
-    launch(std::false_type{}, {});
-  }
+  if constexpr (decode) p.syncCodecWorkers();
+  if (base & 1) dispatch<Op, WindowParity::Odd>(input, output, local, n, base, next, counter, outliers, overlap);
+  else dispatch<Op, WindowParity::Even>(input, output, local, n, base, next, counter, outliers, overlap);
   // A solo DRC needs only the normal Simple barrier before posting head.
   if constexpr (Op == SegmentOp::Copy) if (overlap) return 0;
   finishSlice(p, tid, encode ? state.sendDone : state.recvDone, step);

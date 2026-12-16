@@ -357,6 +357,9 @@ ncclResult_t ncclZipCCLReduceScatter(const void* sendbuff, void* recvbuff, size_
   const size_t minRecvCount = (minInputElements - 1) / ranks + 1;
   if (recvcount < minRecvCount || recvcount < ncclZipMinSliceBytes / sizeof(uint16_t))
     return ncclReduceScatter(sendbuff, recvbuff, recvcount, datatype, op, comm, stream);
+  // Every rank's BF16 partition must start on a uint4 boundary.
+  if ((reinterpret_cast<uintptr_t>(sendbuff) | reinterpret_cast<uintptr_t>(recvbuff)) & 15u || recvcount % 8)
+    return ncclInvalidArgument;
   ncclInfo info = {ncclFuncReduceScatter, "ZipCCLReduceScatter", sendbuff, recvbuff, recvcount, datatype, op,
                    0, comm, stream, REDUCESCATTER_CHUNKSTEPS, REDUCESCATTER_SLICESTEPS};
   ncclCollConfig_t config = NCCL_COLLCONFIG_INITIALIZER;

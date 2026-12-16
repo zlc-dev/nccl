@@ -11,9 +11,9 @@ struct ZipCclRingProcess {
   int eltN;
   bool overlap = false;
 
-  __device__ static uint64_t& fifoStep(bool send) {
-    __shared__ uint64_t steps[2];
-    return steps[send];
+  __device__ static uint64_t& fifoStep() {
+    __shared__ uint64_t step;
+    return step;
   }
 
   __device__ int sliceSize() const { return divUp(eltN, 16 * ncclZipSlicesPerChunk) * 16; }
@@ -22,7 +22,7 @@ struct ZipCclRingProcess {
   }
 
   template<int Slices, int, int, int, int, int, int>
-  __device__ void operator()(int tid, int, int slice, int fifoElements, int nSrcs, void** srcs,
+  __device__ void operator()(int tid, int, int slice, int, int nSrcs, void** srcs,
                              int nDsts, void** dsts, int32_t* sizes, uint32_t, uint32_t) {
     using namespace zipccl::device;
     static_assert(Slices == ncclZipSlicesPerChunk, "Simple slice count mismatch");
@@ -32,18 +32,13 @@ struct ZipCclRingProcess {
     if ((decode && !nSrcs) || (encode && !nDsts)) return;
     auto* comm = reinterpret_cast<ncclKernelCommAndChannels*>(ncclShmem.args.comm);
     const unsigned channel = ncclShmem.channelId;
-    const unsigned capacity = fifoElements * sizeof(uint16_t);
-    const uint64_t recvStep = decode ? fifoStep(false) : 0;
-    const unsigned recvSlot = (recvStep % NCCL_STEPS) / ncclZipRing::stepsPerSlice;
-    uint8_t* staged = decode && prims->zipStageRecv() ? comm->zipRecvFrames +
-        (channel * ncclZipFifoSlices + recvSlot) * capacity : nullptr;
     const auto* local = static_cast<const uint16_t*>(work->sendbuff) + inpIx + begin;
     auto* dense = encode ? nullptr : static_cast<uint16_t*>(work->recvbuff) + outIx + begin;
     auto* outliers = encode ? comm->zipSendOutliers + channel * ncclZipFifoSlices * ncclZipOutlierBytes : nullptr;
     int bytes = ncclZipRing::run<Op>(*prims, tid, local, n, work->zipSigma,
         decode ? static_cast<const RingFrameHeader*>(srcs[0]) : nullptr,
-        encode ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(encode),
-        outliers, staged, recvStep, overlap);
+        encode ? static_cast<RingFrameHeader*>(dsts[0]) : nullptr, dense, comm->zipState[channel], fifoStep(),
+        outliers, overlap);
     if (encode && tid == 0 && blockIdx.y == 0) sizes[0] = bytes / sizeof(uint16_t);
   }
 };
