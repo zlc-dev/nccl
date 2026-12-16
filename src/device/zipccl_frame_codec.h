@@ -9,6 +9,7 @@ static_assert(ncclZipCtasPerChannel == 2, "one publisher and one follower per ch
 constexpr unsigned stepsPerSlice = NCCL_STEPS / ncclZipFifoSlices;
 constexpr unsigned maxSegments = FrameLayout(ncclZipRawSliceBytes / sizeof(uint16_t)).segments;
 static_assert(maxSegments <= ncclZipWorkerWarps * kIndicesPerWarp, "index scratch too small");
+static_assert(maxSegments * sizeof(unsigned) + 12 + ncclZipMaxElements <= ncclZipSendTailBytes, "send tail too small");
 static_assert(maxSegments * kDreValuesPerWarp < (1u << 21), "segment index offset overflow");
 
 __device__ __forceinline__ unsigned* indexScratch() {
@@ -62,15 +63,13 @@ __device__ inline unsigned window(float sigma) {
 template<SegmentOp Op, WindowParity InputWindow, WindowRange OutputWindow>
 __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, const uint16_t* local,
                                       unsigned n, unsigned base, unsigned next, ncclZipSliceCounters* counter,
-                                      uint8_t* outliers) {
+                                      uint8_t* sendTail) {
   const auto layout = FrameLayout(n);
   EncodedInput src{};
   EncodedOutput dst{};
   if constexpr (Op != SegmentOp::Encode) src = MakeInput(input, layout);
-  if constexpr (Op != SegmentOp::Copy) {
-    dst = MakeOutput(output, layout);
-    dst.outliers = outliers;
-  } else dst.code_mantissa = output;
+  if constexpr (Op != SegmentOp::Copy) dst = MakeOutput(output, sendTail, layout);
+  else dst.code_mantissa = output;
 
   // All worker warps share one scratch arena, with indices after the segment tiles.
   auto* scratch = static_cast<unsigned char*>(ncclScratchForWarp(0));
@@ -111,16 +110,22 @@ __device__ __noinline__ void transform(const uint8_t* input, uint8_t* output, co
 template<SegmentOp Op, WindowParity InputWindow>
 __device__ __forceinline__ void dispatch(const uint8_t* input, uint8_t* output, const uint16_t* local,
                                          unsigned n, unsigned base, unsigned next, ncclZipSliceCounters* counter,
-                                         uint8_t* outliers) {
+                                         uint8_t* sendTail) {
   if constexpr (Op != SegmentOp::Copy) {
-    if (next >= 128) return transform<Op, InputWindow, WindowRange::High>(input, output, local, n, base, next, counter, outliers);
-    if (next > 121) return transform<Op, InputWindow, WindowRange::Cross>(input, output, local, n, base, next, counter, outliers);
+    if (next >= 128) return transform<Op, InputWindow, WindowRange::High>(input, output, local, n, base, next, counter, sendTail);
+    if (next > 121) return transform<Op, InputWindow, WindowRange::Cross>(input, output, local, n, base, next, counter, sendTail);
   }
-  transform<Op, InputWindow, WindowRange::Low>(input, output, local, n, base, next, counter, outliers);
+  transform<Op, InputWindow, WindowRange::Low>(input, output, local, n, base, next, counter, sendTail);
 }
 
-__device__ __forceinline__ void copyOutliers(int tid, uint8_t* dst, const uint8_t* src, unsigned bytes) {
+__device__ __forceinline__ void copySendTail(int tid, uint8_t* dst, const uint8_t* src, unsigned bytes) {
   constexpr unsigned workers = ncclZipWorkerWarps * 32;
+  // The index table of a partial slice may only be word-aligned.
+  if (reinterpret_cast<uintptr_t>(dst) & 15) {
+    for (unsigned i = tid; i < bytes / 4; i += workers)
+      reinterpret_cast<unsigned*>(dst)[i] = reinterpret_cast<const unsigned*>(src)[i];
+    return;
+  }
   for (unsigned i = tid; i < bytes / 16; i += workers)
     reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
   // Segment reservations are multiples of four bytes, including the last one.
@@ -131,7 +136,7 @@ __device__ __forceinline__ void copyOutliers(int tid, uint8_t* dst, const uint8_
 template<SegmentOp Op, class P>
 __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float* suppliedSigma,
                    const RingFrameHeader* src, RingFrameHeader* dst, uint16_t* dense,
-                   ncclZipChannelState& state, uint64_t step, uint8_t* outliers, uint8_t* staging, unsigned capacity) {
+                   ncclZipChannelState& state, uint64_t step, uint8_t* sendTail, uint8_t* staging, unsigned capacity) {
   constexpr bool decode = Op != SegmentOp::Encode, encode = Op != SegmentOp::Copy;
   const bool leader = blockIdx.y == 0 && tid == 0;
   if (decode && staging) {
@@ -150,7 +155,7 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
   auto* output = encode ? reinterpret_cast<uint8_t*>(dst + 1) : reinterpret_cast<uint8_t*>(dense);
   const unsigned slot = (step % NCCL_STEPS) / stepsPerSlice;
   auto* counter = &state.reservations[slot];
-  if constexpr (encode) outliers += slot * ncclZipOutlierBytes;
+  if constexpr (encode) sendTail += slot * ncclZipSendTailBytes;
   if constexpr (Op == SegmentOp::Dre) {
     const auto layout = FrameLayout(n);
     if (tid < layout.segments) indexScratch()[tid] = MakeInput(input, layout).segment_indices[tid];
@@ -172,8 +177,8 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
     next = __shfl_sync(0xffffffffu, next, 0);
   }
   if constexpr (Op == SegmentOp::Dre) p.syncCodecWorkers();
-  if (base & 1) dispatch<Op, WindowParity::Odd>(input, output, local, n, base, next, counter, outliers);
-  else dispatch<Op, WindowParity::Even>(input, output, local, n, base, next, counter, outliers);
+  if (base & 1) dispatch<Op, WindowParity::Odd>(input, output, local, n, base, next, counter, sendTail);
+  else dispatch<Op, WindowParity::Even>(input, output, local, n, base, next, counter, sendTail);
   if (decode && staging) stageJoin<false>(p, tid, state);
   else finishSlice(p, tid, encode ? state.sendDone : state.recvDone, step);
   if constexpr (encode) {
@@ -184,10 +189,11 @@ __device__ int run(P& p, int tid, const uint16_t* local, unsigned n, const float
     if (tid == 0) used = counter->outlierBytes;
     p.syncCodecWorkers();
     if (ncclShmem.aborted) return 0;
-    const unsigned offset = FrameLayout(n).outliers;
-    copyOutliers(tid, output + offset, outliers, used);
+    const auto layout = FrameLayout(n);
+    const unsigned payloadBytes = layout.outliers + used;
+    copySendTail(tid, output + layout.segment_indices, sendTail, payloadBytes - layout.segment_indices);
     if (tid != 0) return 0;
-    unsigned bytes = sizeof(RingFrameHeader) + offset + used;
+    unsigned bytes = sizeof(RingFrameHeader) + payloadBytes;
     *dst = {n, contributors, uint16_t(next), 0, sigma, bytes};
     // Reset before posting; neither CTA can reuse this FIFO slot until credit returns.
     *counter = {};
