@@ -50,7 +50,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 #ifdef ZIPCCL_STAGE_TIMING
     unsigned long long start = measure ? zipStageTime() : 0;
 #endif
-    if constexpr (Zip) Codec::encodeSend(prims, work, offset, nelem);
+    if constexpr (Zip) Codec::encodeSend(prims, work, offset, nelem, elemOffset != 0);
     else prims.send(offset, nelem);
 #ifdef ZIPCCL_STAGE_TIMING
     unsigned long long encoded = measure ? zipStageTime() : 0;
@@ -70,7 +70,8 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 #endif
     rankDest = ringRanks[0];
     offset = dataOffset + rankDest * count;
-    if constexpr (Zip) Codec::decodeReduceCopy(prims, work, offset, dataOffset, nelem, /*postOp=*/true);
+    if constexpr (Zip) Codec::decodeReduceCopy(prims, work, offset, dataOffset, nelem, /*postOp=*/true,
+                                              elemOffset + nelem < channelCount);
     else prims.recvReduceCopy(offset, dataOffset, nelem, true);
 #ifdef ZIPCCL_STAGE_TIMING
     if (measure) {

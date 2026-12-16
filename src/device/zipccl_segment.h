@@ -59,10 +59,10 @@ __device__ inline EncodedInput MakeInput(const std::uint8_t* data, const Layout&
             data + layout.outliers};
 }
 
-__device__ inline EncodedOutput MakeOutput(std::uint8_t* data, std::uint8_t* sendTail, const Layout& layout) {
+__device__ inline EncodedOutput MakeOutput(std::uint8_t* data, const Layout& layout) {
     return {data + layout.code_mantissa, reinterpret_cast<uint2*>(data + layout.codes_2bit),
             reinterpret_cast<std::uint32_t*>(data + layout.signs),
-            reinterpret_cast<std::uint32_t*>(sendTail), sendTail + (layout.outliers - layout.segment_indices)};
+            reinterpret_cast<std::uint32_t*>(data + layout.segment_indices), data + layout.outliers};
 }
 
 // Each 32-value word stores C0:mantissa bytes, two C2:C1 words and one

@@ -322,6 +322,11 @@ public:
     int prev = ncclShmem.channel.ring.prev;
     return ncclShmem.channel.peers[prev]->recv[NCCL_CONN_ZIPCCL].flags & ncclZipStageRecv;
   }
+  // CTA 0 consumes both DRC slices and posts head. The follower only needs
+  // to advance its private receive cursor before the next DRE.
+  __device__ void zipSkipRecvChunk() {
+    if (flags & RoleWaitRecv) step += SlicePerChunk * StepPerSlice;
+  }
   static inline __device__ void sendPeerNotify(int peer, int connIndex, int steps) {
     ncclDevChannelPeer* peerPtr = ncclShmem.channel.peers[peer];
     peerPtr->send[connIndex].step += steps;

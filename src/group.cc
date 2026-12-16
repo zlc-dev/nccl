@@ -283,11 +283,11 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
       NCCLCHECK(ncclTransportP2pConnect(comm, c, 1, &ring->prev, 1, &ring->next, NCCL_CONN_ZIPCCL));
     }
     NCCLCHECK(ncclTransportP2pSetup(comm, &comm->graphs[NCCL_ALGO_RING], NCCL_CONN_ZIPCCL));
-    uint8_t* tails;
+    uint8_t* outliers;
     const size_t slots = size_t(comm->nChannels) * ncclZipFifoSlices;
-    NCCLCHECK(ncclCudaMalloc(&tails, slots * ncclZipSendTailBytes, comm->memManager));
-    ncclCommPushCudaFree(comm, tails);
-    NCCLCHECK(ncclCudaMemcpy(&device->zipSendTails, &tails, 1));
+    NCCLCHECK(ncclCudaMalloc(&outliers, slots * ncclZipOutlierBytes, comm->memManager));
+    ncclCommPushCudaFree(comm, outliers);
+    NCCLCHECK(ncclCudaMemcpy(&device->zipSendOutliers, &outliers, 1));
     bool stageRecv = false;
     for (int c = 0; c < comm->nChannels; ++c) {
       const auto& channel = comm->channels[c];

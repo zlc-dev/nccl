@@ -248,9 +248,7 @@ struct alignas(16) ncclZipChannelState {
 #define NCCL_MAX_CONNS 3
 constexpr int ncclZipMinSliceBytes = 512 << 10;
 constexpr int ncclZipRawSliceBytes = 1 << 20;
-constexpr int ncclZipMaxElements = ncclZipRawSliceBytes / sizeof(uint16_t);
-// One index per 1024 values, up to 12 bytes of alignment, and one exponent per value.
-constexpr int ncclZipSendTailBytes = (ncclZipMaxElements / 1024 * sizeof(unsigned) + 12 + ncclZipMaxElements + 127) & ~127;
+constexpr int ncclZipOutlierBytes = ncclZipRawSliceBytes / sizeof(uint16_t); // One exponent per BF16.
 constexpr int ncclZipWorkerWarps = 16;
 constexpr int ncclZipTotalWarps = ncclZipWorkerWarps + 1;
 static_assert(ncclZipTotalWarps * WARP_SIZE >= NCCL_SIMPLE_EXTRA_GROUP_IF_NTHREADS_GE, "ZipCCL requires the Simple post warp");
@@ -534,7 +532,7 @@ struct alignas(16) ncclKernelCommAndChannels {
   struct ncclKernelComm comm;
   struct ncclDevChannel channels[MAXCHANNELS];
   ncclZipChannelState zipState[MAXCHANNELS];
-  uint8_t* zipSendTails; // Local segment indices and outliers per channel and send FIFO slot.
+  uint8_t* zipSendOutliers; // One local buffer per channel and send FIFO slot.
   uint8_t* zipRecvFrames; // One local frame per channel for non-local receive FIFOs.
   unsigned zipCompletedCtas[MAXCHANNELS];
 };

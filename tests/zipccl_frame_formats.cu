@@ -28,9 +28,9 @@ __global__ void loopback(ncclKernelCommAndChannels* comm, ncclDevChannelPeer** p
   Primitives<__nv_bfloat16, FuncSum<__nv_bfloat16>, FanSymmetric<1>, 0, Proto, 0> p(
       threadIdx.x, blockDim.x, &peer, &peer, nullptr, nullptr, 0, 0, NCCL_CONN_ZIPCCL, NCCL_CONN_ZIPCCL);
   for (int i = 0; i < 3; ++i) {
-    Codec::encodeSend(p, &work, 0, n);
+    Codec::encodeSend(p, &work, 0, n, i != 0);
     Codec::decodeReduceEncodeSend(p, &work, n, n);
-    Codec::decodeReduceCopy(p, &work, 2*n, 0, n, true);
+    Codec::decodeReduceCopy(p, &work, 2*n, i*n, n, true, i != 2);
   }
 }
 
@@ -53,8 +53,8 @@ int main() {
   auto* comm = allocate<ncclKernelCommAndChannels>();
   auto* abortFlag = allocate<unsigned>();
   auto* staging = allocate<uint8_t>(capacity);
-  auto* tails = allocate<uint8_t>(ncclZipFifoSlices * ncclZipSendTailBytes);
-  check(cudaMemcpy(&comm->zipSendTails, &tails, sizeof(tails), cudaMemcpyHostToDevice));
+  auto* outliers = allocate<uint8_t>(ncclZipFifoSlices * ncclZipOutlierBytes);
+  check(cudaMemcpy(&comm->zipSendOutliers, &outliers, sizeof(outliers), cudaMemcpyHostToDevice));
   check(cudaMemcpy(&comm->comm.abortFlag, &abortFlag, sizeof(abortFlag), cudaMemcpyHostToDevice));
   check(cudaMemcpy(&comm->zipRecvFrames, &staging, sizeof(staging), cudaMemcpyHostToDevice));
   auto* peer = allocate<ncclDevChannelPeer>();
@@ -62,9 +62,9 @@ int main() {
   check(cudaMemcpy(peers, &peer, sizeof(peer), cudaMemcpyHostToDevice));
   auto* progress = allocate<uint64_t>(2);
   auto* input = allocate<uint16_t>(3*chunk + 7);
-  auto* output = allocate<uint16_t>(chunk + 16);
+  auto* output = allocate<uint16_t>(3*chunk + 16);
   auto* sigma = allocate<float>();
-  std::vector<uint16_t> x(3*chunk), y(chunk);
+  std::vector<uint16_t> x(3*chunk), y(3*chunk);
   auto* local = allocate<char>(ncclZipStepBytes * NCCL_STEPS);
   char* host;
   check(cudaHostAlloc(&host, ncclZipStepBytes * NCCL_STEPS, cudaHostAllocMapped));
@@ -97,16 +97,16 @@ int main() {
           x[i] = __bfloat16_as_ushort(__float2bfloat16(v));
         }
         check(cudaMemcpy(work.sendbuff, x.data(), 6*n, cudaMemcpyHostToDevice));
-        check(cudaMemset(result - 1, 0xa5, (n + 2) * sizeof(uint16_t)));
+        check(cudaMemset(result - 1, 0xa5, (3*n + 2) * sizeof(uint16_t)));
         check(cudaMemcpy(sigma, &s, sizeof(s), cudaMemcpyHostToDevice));
         void* args[] = {&comm, &peers, &work, &n};
         check(cudaLaunchCooperativeKernel((void*)loopback, dim3(1, ncclZipCtasPerChannel),
                                           ncclZipTotalWarps * 32, args, scratch));
         check(cudaDeviceSynchronize());
-        check(cudaMemcpy(y.data(), work.recvbuff, 2*n, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(y.data(), work.recvbuff, 6*n, cudaMemcpyDeviceToHost));
         uint16_t before, after;
         check(cudaMemcpy(&before, result - 1, 2, cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(&after, result + n, 2, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(&after, result + 3*n, 2, cudaMemcpyDeviceToHost));
         if (before != 0xa5a5 || after != 0xa5a5) return 4;
         check(cudaMemcpy(&links, peer, sizeof(links), cudaMemcpyDeviceToHost));
         uint64_t steps[2];
@@ -117,17 +117,19 @@ int main() {
           auto a = __ushort_as_bfloat16(x[i]);
           for (int j = 1; j < 3; ++j)
             a = __float2bfloat16(float(a) + float(__ushort_as_bfloat16(x[i+j*n])));
-          if (__bfloat16_as_ushort(a) != y[i]) {
-            fprintf(stderr, "staged=%d n=%d sigma=%g index=%d expected=%04x actual=%04x\n",
-                    staged, n, s, i, __bfloat16_as_ushort(a), y[i]);
-            return 3;
+          for (int k = 0; k < 3; ++k) {
+            if (__bfloat16_as_ushort(a) != y[k*n+i]) {
+              fprintf(stderr, "staged=%d n=%d sigma=%g chunk=%d index=%d expected=%04x actual=%04x\n",
+                      staged, n, s, k, i, __bfloat16_as_ushort(a), y[k*n+i]);
+              return 3;
+            }
           }
         }
       }
     }
   }
   check(cudaFreeHost(host));
-  for (void* p : std::vector<void*>{comm, abortFlag, staging, tails, peer, peers, progress, input, output, sigma, local})
+  for (void* p : std::vector<void*>{comm, abortFlag, staging, outliers, peer, peers, progress, input, output, sigma, local})
     check(cudaFree(p));
   puts("PASS: paired CTAs, two Simple slices, local/staged FIFO wraparound, BF16 Encode/DRE/Copy");
 }
